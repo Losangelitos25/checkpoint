@@ -8,9 +8,9 @@ keep_vars = true   # las variables y secretos se cargan en el panel de Cloudflar
 # La página busca al Worker en api.kioscocheckpoint.com.ar (está escrita en docs/index.html).
 # ACTIVALO cuando kioscocheckpoint.com.ar figure "Active" en Cloudflare:
 # borrá el "# " del principio de las 3 líneas de abajo y guardá. Cloudflare vuelve a publicar solo.
-# [[routes]]
-# pattern = "api.kioscocheckpoint.com.ar"
-# custom_domain = true
+ [[routes]]
+ pattern = "api.kioscocheckpoint.com.ar"
+ custom_domain = true
 
 [[d1_databases]]
 binding = "DB"
