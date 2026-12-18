@@ -1,0 +1,278 @@
+# Kiosco Checkpoint — Tienda online
+
+La tienda de **kioscocheckpoint.com.ar** es una sola página, en negro y verde, con un panel de administración escondido. Tiene:
+
+- carrito en 3 pasos: carrito, tus datos y pago;
+- pago por transferencia o con Mercado Pago (se confirma solo) para retiro en el local y envío por moto en AMBA;
+- envío por correo al resto del país, que se cierra por WhatsApp con el pedido ya armado;
+- número de orden y mails en cada estado del pedido;
+- stock en vivo y zonas de envío con precio aproximado (el envío nunca se cobra en la página);
+- fotos y videos subidos desde el panel;
+- captcha contra bots;
+- botón de arrepentimiento y textos legales;
+- copias de seguridad.
+
+Todo vive en dos lugares:
+
+| Dónde | Qué hay |
+|---|---|
+| **GitHub Pages** (`docs/`) | La página: `kioscocheckpoint.com.ar` |
+| **Cloudflare Worker** (`src/index.js`) | El "cerebro" en `api.kioscocheckpoint.com.ar`: pedidos, stock, productos, fotos, cobros y mails |
+
+## Qué hay en este repositorio
+
+| Archivo | Para qué sirve |
+|---|---|
+| `docs/index.html` | La página que ven tus clientes, con el panel escondido. Ya sabe que el Worker está en `api.kioscocheckpoint.com.ar` |
+| `docs/logo.webp` | El logo de la página |
+| `docs/logo.png` | El logo de los mails |
+| `docs/og.jpg` | La imagen que aparece cuando compartís el link por WhatsApp o redes |
+| `docs/favicon.png`, `docs/apple-touch-icon.png` | El ícono de la pestaña y el del celular |
+| `docs/CNAME` | Le dice a GitHub Pages que la página va en `kioscocheckpoint.com.ar` |
+| `docs/robots.txt`, `docs/.nojekyll` | Ajustes de GitHub Pages y buscadores |
+| `src/index.js` | El Worker de Cloudflare |
+| `wrangler.toml` | La configuración del Worker: base de datos, bucket de fotos, limpieza automática y la dirección `api.kioscocheckpoint.com.ar`. Cloudflare la lee cada vez que publica |
+| `CHECKLIST.md` | Lo legal e impositivo que tenés que revisar antes de vender |
+| `README.md` | Esta guía |
+
+> **El repositorio es público: nunca subas claves.** Todas van en Cloudflare, en *Variables and Secrets*.
+> **El Worker se publica solo desde este repo:** cada vez que cambiás un archivo en GitHub, Cloudflare lo vuelve a publicar en uno o dos minutos. La página también se actualiza sola con GitHub Pages.
+> La base de datos crea y actualiza sus tablas sola: actualizar el Worker no borra pedidos.
+
+---
+
+## Cómo funciona un pedido
+
+1. **Carrito:** el cliente elige productos, colores y cantidades. Los precios por cantidad se aplican solos.
+2. **Tus datos:** nombre, email, teléfono y cómo lo recibe:
+   - **Retiro en el local.**
+   - **Envío por moto (AMBA):** elige la zona y ve el precio **aproximado** del envío.
+   - **Envío por correo (resto del país):** dirección, localidad, provincia y código postal.
+3. **Pago:** elige el medio, ve el total de los productos, acepta los términos y pasa el captcha. **Con envío por correo no hay pago online:** el botón dice **Finalizar por WhatsApp**.
+4. Se crea el **N° de orden** (CP-0001…) y se **reserva el stock**. Al cliente le llega un **mail tipo comprobante** con el logo, sus datos, la entrega, el detalle con precios y el total; a vos te llega el mismo comprobante como aviso de pedido nuevo.
+5. **Transferencia:** el cliente transfiere y te manda el comprobante por WhatsApp (la página le da el botón). **Tocá Confirmar pago solo cuando veas la plata en tu cuenta.** Si no paga en 24 horas, la reserva vence y el stock vuelve solo.
+6. **Mercado Pago:** cuando MP aprueba el pago, el pedido se confirma solo. Si no paga en 2 horas, el stock vuelve. El cobro va directo a tu cuenta de MP.
+7. **Correo:** el pedido queda registrado con su N° y el stock reservado 24 horas, y al cliente se le abre WhatsApp con un mensaje armado (productos, colores, cantidades, precios, total, dirección completa, nombre, email y teléfono). Cotizás el envío, le pasás cómo pagar y, cuando cobrás, tocás **Confirmar pago**.
+8. Desde el panel avanzás el pedido y al cliente le llega **un mail en cada cambio**:
+
+| Estado | Botón | Mail al cliente |
+|---|---|---|
+| Pendiente | **Confirmar pago** | "Confirmamos tu pedido" |
+| Confirmado | **Marcar Armado** | "Estamos armando tu pedido" |
+| Armado | **Marcar Listo para retirar** o **Despachado** | "Listo para retirar", con la fecha límite, o "Despachamos tu pedido" |
+| Listo o Despachado | **Marcar Entregado** | "¡Gracias por tu compra!", con la factura si la cargaste |
+| Cualquiera antes de Entregado | **Cancelar y liberar stock** | "Cancelamos tu pedido", con el motivo que escribas |
+
+El panel te avisa en verde si el mail salió, y en rojo con el motivo si no salió.
+
+**Retiro en el kiosco.** El cliente tiene **72 horas hábiles** para retirar; se cuentan de lunes a sábado y el domingo no suma. Ejemplo: si lo marcás listo el viernes a las 15:00, puede retirar hasta el martes a las 15:00. Si se pasa, el pedido figura como **PLAZO DE RETIRO VENCIDO**, pero no se cancela solo: lo decidís vos.
+
+**Envíos.** La pestaña **Envíos** tiene tres cajas: **1. Retiro en el local**, **2. Envío por moto (AMBA)** y **3. Envío por correo**. **El envío nunca se suma a lo que paga el cliente en la página**: se arregla y se paga aparte por WhatsApp.
+
+En la caja de moto cargás una zona por renglón con su precio **aproximado**:
+```
+CABA: 3000
+1er cordón Oeste: 4500
+1er cordón Sur: 4500
+2do cordón:
+```
+- **Con precio:** el cliente ve «aprox. $3.000 · se confirma por WhatsApp». Paga los productos con transferencia o Mercado Pago.
+- **Sin precio** (como "2do cordón:"): figura «a confirmar».
+- **«Otra zona de AMBA»:** acepta direcciones fuera de la lista, a confirmar. Si no llegás, cancelás con el motivo.
+- Cuando acordás el costo, lo escribís en el pedido y tocás **Confirmar costo de envío**: al cliente le llega un mail con el costo. Lo cobrado no cambia.
+
+En la caja de correo podés poner otro WhatsApp para esas compras (vacío = el del kiosco).
+
+**Factura.** La emitís aparte. Pegás el N° o el link en **Guardar factura**: al cliente le llega por mail y también va en el mail de "Entregado".
+
+**Arrepentimiento (10 días corridos).** El link está arriba, en la barra (chico), y en el pie de página. El cliente escribe su N° de orden y el email de la compra; le llega un código de constancia (AR-0001…) y a vos un aviso. Lo gestionás en el panel, en **Arrepentimientos**. Los gastos de devolución los paga el vendedor.
+
+**Efectivo.** No se pide online: solo en el local, sujeto a stock y sin reservas.
+
+---
+
+## Puesta en marcha
+
+Hacé las partes en orden. Necesitás cuentas en Cloudflare, GitHub, Resend y Mercado Pago Developers, y la clave fiscal del titular para NIC Argentina y ARCA.
+
+### PARTE 1 — El Worker en Cloudflare (conectado a GitHub)
+1. **Base de datos:** **Storage & Databases** → **D1 SQL Database** → **Create** → `checkpoint`. Su *Database ID* va en `wrangler.toml`, y ya está cargado: `368bea7e-536b-4855-b5de-f3aed1d75fb4`. No corras nada en la consola: las tablas se crean solas.
+2. **Fotos y videos (R2):** **R2 Object Storage**. Te pide una tarjeta, pero no cobra dentro del plan gratis (10 GB). **Create bucket** → `checkpoint-media`. No actives el acceso público.
+3. **Conectar el repo:** **Workers & Pages** → **Create** → **Import a repository** → conectá GitHub con acceso **solo** al repo `checkpoint` → elegí el repo → nombre `checkpoint`, comando `npx wrangler deploy` → **Deploy**.
+4. **No agregues bindings a mano** (Settings → Bindings): la base, el bucket y la limpieza automática de cada 15 minutos vienen en `wrangler.toml`.
+
+**Control:** `https://checkpoint.ewielcrack.workers.dev/stock` tiene que responder `{"ok":true,"stock":{}}`.
+
+### PARTE 2 — La página y el dominio
+`docs/CNAME` dice `kioscocheckpoint.com.ar`, así que GitHub manda todas las visitas al dominio. La página se ve recién cuando el dominio apunta a GitHub.
+
+1. **Subí el repo:** **Add file** → **Upload files** → arrastrá todo lo que hay adentro de la carpeta `checkpoint` del zip → **Commit changes**. Para actualizar un archivo suelto, entrá a su carpeta (`docs` o `src`) y subilo ahí: reemplaza al anterior.
+2. **GitHub Pages:** **Settings** → **Pages** → *Deploy from a branch* → branch `main`, carpeta **`/docs`** → **Save**.
+3. **Dominio en Cloudflare:** **Add a domain** → `kioscocheckpoint.com.ar` → plan **Free**. En [nic.ar](https://nic.ar), con la clave fiscal del titular, delegá el dominio a los dos *nameservers* que te da Cloudflare.
+4. **DNS en Cloudflare**, todos con la nube gris (**DNS only**):
+   - cuatro registros `A` para `@`: `185.199.108.153`, `185.199.109.153`, `185.199.110.153` y `185.199.111.153`;
+   - un `CNAME` de `www` a `losangelitos25.github.io`.
+5. Cuando Cloudflare diga **Active** y GitHub verifique el dominio, tildá **Enforce HTTPS** en *Pages*. GitHub primero tiene que emitir el certificado, y eso puede tardar hasta 24 horas: si la casilla no te deja, esperá. Si al día siguiente sigue igual, borrá el dominio en *Custom domain*, guardá y volvé a escribirlo.
+6. **Dirección del Worker:** en GitHub, editá `wrangler.toml` y sacale el `# ` a las tres líneas de `[[routes]]` (`pattern = "api.kioscocheckpoint.com.ar"`, `custom_domain = true`) → **Commit changes**. Cloudflare vuelve a publicar y crea solo el registro DNS de `api`: no lo cargues a mano. Si ya existe un registro `api` en el DNS, borralo antes. La página ya trae esta dirección escrita. ✓ Hecho.
+
+**Control:** abrí `https://api.kioscocheckpoint.com.ar/salud`. Tenés que ver `"db":true` y `"media":true`.
+
+### PARTE 3 — Mails y captcha
+1. **Resend:** **Domains** → **Add Domain** → `kioscocheckpoint.com.ar` → cargá en Cloudflare los registros que te pide → esperá a que diga **Verified**. Después, **API Keys** → **Create API Key** (*Sending access*).
+2. **Turnstile:** en Cloudflare → **Turnstile** → **Add widget**. Nombre `Checkpoint`, hostnames `kioscocheckpoint.com.ar` y `www.kioscocheckpoint.com.ar`, modo **Managed**. Guardá la **Site Key** para el panel; la **Secret Key** va en la Parte 5.
+
+### PARTE 4 — Mercado Pago (producción)
+1. [mercadopago.com.ar/developers](https://www.mercadopago.com.ar/developers) → **Tus integraciones** → **Crear aplicación** → *Pagos online* → **Checkout Pro**. Usá la cuenta del kiosco: es la que cobra.
+2. **Credenciales de producción.** Si te pide activarlas, completá el rubro y el sitio `https://kioscocheckpoint.com.ar`. Copiá el **Access Token** (`APP_USR-…`).
+3. **Configuración de la aplicación:** producto **Checkout Pro**, API **de Preferencias**. Dejá vacía la URL de OAuth. Si la aplicación venía de una página anterior, en **Webhooks** borrá la dirección vieja o cambiala por `https://api.kioscocheckpoint.com.ar/webhook` (evento *Pagos*).
+
+No hace falta configurar webhooks ni direcciones de vuelta: el Worker se los manda a Mercado Pago en cada pago.
+
+### PARTE 5 — Variables del Worker
+Worker → **Settings** → **Variables and Secrets** → **Add**:
+
+| Nombre | Tipo | Valor |
+|---|---|---|
+| `ADMIN_PASSWORD` | Secret | Contraseña del panel: 16 caracteres o más, que no uses en otro lado |
+| `MP_ACCESS_TOKEN` | Secret | El Access Token de Mercado Pago |
+| `RESEND_API_KEY` | Secret | La API key de Resend |
+| `TURNSTILE_SECRET` | Secret | La Secret Key de Turnstile |
+| `ALLOWED_ORIGIN` | Text | `https://kioscocheckpoint.com.ar,https://www.kioscocheckpoint.com.ar` |
+| `MAIL_FROM` | Text | `Kiosco Checkpoint <pedidos@kioscocheckpoint.com.ar>` |
+| `MAIL_OWNER` | Text | Tu mail, donde te llegan los avisos |
+| `ALIAS` | Text | Opcional. Si lo cargás, manda sobre el alias del panel en los mails |
+| `RETIRO_TEXTO` | Text | `Víctor Martínez 53, Caballito. Lunes a sábado de 10 a 21 hs` |
+
+**Control:** en `https://api.kioscocheckpoint.com.ar/salud`, todos los valores tienen que dar `true`.
+
+### PARTE 6 — Primer ingreso al panel
+1. Abrí `https://kioscocheckpoint.com.ar` y tocá **5 veces seguidas** la zona vacía debajo de «© Kiosco Checkpoint».
+2. Escribí tu `ADMIN_PASSWORD`.
+3. En **Ajustes → Seguridad**, pegá la **Site Key** de Turnstile. En **Mercado Pago**, tocá **Probar conexión** (todos los ítems con ✓) y **Probar Mercado Pago**.
+4. En **Emails**, tocá **Enviar mail de prueba**: te tiene que llegar a `MAIL_OWNER`.
+5. Completá lo que el panel marca como faltante. El **alias** va en **Ajustes → Tu comercio**: sale en el checkout, en la pantalla de pedido recibido y en los mails. Después, el email de contacto y el link de Data Fiscal. Cargá también zonas, productos, precios, fotos y videos.
+6. Tocá **Guardar y publicar**. **Hasta que lo hagas, la tienda no acepta pedidos**: es a propósito, para que los precios salgan siempre de Cloudflare.
+7. En **Precios & Stock**, cargá las cantidades y tocá **Guardar stock**.
+
+Desde ahí, cada cambio se publica con **Guardar y publicar**, sin tocar GitHub. El botón está fijo abajo a la derecha del panel, así no tenés que bajar hasta el final.
+
+Las pestañas del panel están explicadas más abajo, en **El panel: pestañas**.
+
+### PARTE 7 — Prueba con plata real
+1. Creá un producto `Prueba` con un precio bajo y publicá.
+2. Otra persona lo compra desde su cuenta de Mercado Pago, con retiro en el kiosco (MP no te deja pagarte a vos mismo). En el panel tiene que quedar **Confirmado** solo.
+3. Devolvé el pago desde tu cuenta de Mercado Pago. El pedido pasa a **REVISAR** y te llega un aviso. Cancelalo.
+4. Hacé un pedido por transferencia y cancelalo: el stock tiene que volver.
+5. Borrá el producto `Prueba` y publicá.
+
+### PARTE 8 — Data Fiscal
+En ARCA, con clave fiscal → **Formulario 960/D** → generación para sitios web → `https://kioscocheckpoint.com.ar`. Pegá el link del QR en el panel, caja **Datos legales**, y tocá **Guardar y publicar**. En el pie de la página aparece el botón «Data Fiscal (ARCA)».
+
+---
+
+## El panel: pestañas
+Entrás tocando 5 veces la zona vacía debajo de «© Kiosco Checkpoint» y escribiendo tu `ADMIN_PASSWORD`. En la compu las pestañas están a la izquierda; en el celular, en una barra arriba que se desliza de costado. Los botones **↑** y **↓** de la derecha te llevan arriba o al fondo de la pestaña. **Guardar y publicar** aparece fijo en las pestañas que cambian la tienda: Precios & Stock, Portada & Promos, Envíos, Mercado Pago y Ajustes.
+
+| Pestaña | Para qué |
+|---|---|
+| **Precios & Stock** | Cada producto es una tarjeta con su foto, precio, cantidad de fotos y videos, colores y el stock disponible ahora (vacío = sin límite; se guarda con **Guardar stock**). **Editar producto** abre cuatro pasos: **1. Fotos y videos** (hasta 8 fotos y 3 videos o links de YouTube; se ordenan **arrastrando desde ⠿** o con ◀ ★ ▶; el primero es el que se ve grande; cada foto tiene **Ajustar** para encuadrarla y un **Color** para asociarla), **2. Nombre y descripción**, **3. Precio** (y precios por cantidad) y **4. Colores**. Abajo: **Hacer artículo principal**, **Duplicar** y **Borrar** |
+| **Portada & Promos** | Lo primero que ve el cliente, en este orden: **portada** (foto grande con título, texto y botón opcionales), **promos** (productos marcados como promo, con el precio de antes tachado y el % de descuento) y **artículo principal** (el producto grande). Cada foto se encuadra arrastrándola dentro del recuadro y con el zoom, y la vista previa muestra cómo queda en el celular, en la compu y en el catálogo |
+| **Dashboard** | Ventas de hoy, de los últimos 7 días y del mes, ticket promedio, gastos y resultado del mes (ventas − gastos), lo que hay para hacer, ventas de los últimos 14 días, lo más vendido y lo cobrado por medio de pago |
+| **Historial** | **Pedidos cerrados** (entregados, cancelados y vencidos), con buscador por N°, nombre, email o teléfono. **Movimientos de stock**: cada entrada y salida, con motivo, pedido y lo que quedó |
+| **Pedidos** | Los pedidos activos, con 🏪 retiro, 🛵 moto o 📦 correo. El número en amarillo al lado de la pestaña es la cantidad de pendientes y a revisar. Desde acá cambiás el estado, confirmás el costo del envío, guardás la factura o cancelás |
+| **Arrepentimientos** | Las solicitudes, con su código y si están dentro de los 10 días |
+| **Envíos** | Tres cajas: retiro en el local, moto AMBA (zonas con precio aproximado y «Otra zona») y correo (texto y WhatsApp donde llegan esas compras) |
+| **Mercado Pago** | Cobro automático, cuotas, **Probar conexión**, **Probar Mercado Pago** (pide un link de prueba sin cobrar y, si falla, te muestra el motivo exacto) y las formas de pago con su descuento |
+| **Emails** | **Ver y probar cada mail**: los 13 mails (pedido recibido por transferencia, por MP, por correo, confirmado, armado, listo, despachado, envío confirmado, entregado, cancelado, factura, arrepentimiento y el aviso para vos) con un pedido de ejemplo. **Ver** lo muestra en el panel y **Enviarme** te lo manda a tu mail con [PRUEBA]. No se crea ningún pedido. **Mensajes de WhatsApp**: cómo le queda escrito el mensaje al cliente (compra por correo, comprobante de transferencia y burbuja de consultas), con **Abrir en WhatsApp**. Abajo, los mails que salieron y si fallaron |
+| **Notif. Push** | Aviso al celular con la app gratis **ntfy** (ver abajo). 🔕 en la pestaña quiere decir que está apagado |
+| **Gastos** | Cargás gastos (fecha, monto, categoría, detalle) y ves el total del mes por categoría. Se descuentan en el Dashboard |
+| **Ajustes** | Tu comercio (con el **alias**), logo, burbuja de WhatsApp, carrito, datos legales, captcha y copias de seguridad |
+
+Arriba de todas las pestañas aparece en naranja lo que falta completar, con un toque que te lleva a Ajustes.
+
+**Notificaciones al celular:**
+1. En **Notif. Push** tocá **Activar notificaciones**. Se genera un tema privado (`checkpoint-…`).
+2. Instalá la app **ntfy** (App Store o Google Play), tocá **+** y escribí ese tema exacto.
+3. Tocá **Mandar aviso de prueba**: te tiene que sonar el celular.
+4. Elegí qué querés que te avise: pedido nuevo, pago aprobado, pedido para revisar o arrepentimiento.
+
+El tema funciona como una contraseña: no lo compartas. Si se filtra, tocá **Cambiar tema** y volvé a suscribirte. Los avisos no llevan los datos completos del cliente.
+
+**Burbuja de WhatsApp:** la tienda muestra una nube verde flotando abajo a la derecha («¿Consultas?») que abre un chat al `5491158534555` con el mensaje «¡Hola Kiosco Checkpoint! 👋 Tengo una consulta:». Cuando aparece la barra del carrito, la burbuja sube para no taparla. El número, el mensaje y si se muestra o no se cambian en **Ajustes → Burbuja de WhatsApp**.
+
+**Menú de la tienda:** arriba están **Promos**, **Productos ▾** (todos los productos con foto y precio; tocás uno y te lleva) y **Ayuda ▾** (cómo comprar, envíos y retiro, términos, privacidad, datos del vendedor y arrepentimiento). En el celular se abre con ☰. Abajo a la izquierda aparecen **↑** (ir arriba de todo) y **↓** (ir al fondo).
+
+**Foto por color:** si a una foto le ponés un color (por ejemplo, Azul), cuando el cliente toca ese color se muestra esa foto, y en el carrito aparece esa foto con «Color: Azul».
+
+**Otros datos útiles:**
+- Videos: hasta 60 MB, mejor en MP4 (los `.mov` del iPhone pueden no verse en Android), o un link de YouTube.
+- Precios por cantidad: `3:4000, 6:3600` significa desde 3 unidades a $4.000 c/u y desde 6 a $3.600 c/u.
+- **Promos:** los productos en promo aparecen solo en esa sección. Se cobra el «precio ahora», y el «precio antes» es solo visual: tiene que ser un precio anterior real, porque inflarlo puede ser publicidad engañosa.
+- **REVISAR** (en rojo): el monto no coincide, hubo devolución, contracargo o reclamo en Mercado Pago, o el pago llegó con la reserva vencida. No entregues sin mirarlo en MP.
+- Copias: **Ajustes → Guardar y copias**. **Descargar pedidos (Excel)** es para tu contador; la **Copia de seguridad completa** incluye pedidos, stock, movimientos, gastos y configuración, y conviene guardarla una vez por semana fuera de la compu.
+
+## Los mails
+Todos los mails salen del Worker por Resend, con el logo y el diseño negro y verde. Resend solo los entrega; no se configura nada ahí, salvo verificar el dominio.
+
+| Cuándo | Al cliente | A vos (`MAIL_OWNER`) |
+|---|---|---|
+| Hace el pedido | Comprobante completo y cómo seguir (alias, MP, o WhatsApp si es por correo) | Comprobante y aclaraciones del cliente |
+| Mercado Pago aprueba | "Pago confirmado" con comprobante | "Pago aprobado" (o ⚠️ REVISAR) |
+| Confirmar pago / Armado / Listo / Despachado / Entregado | Un mail por cada estado (el de "listo" trae la fecha límite de retiro) | — |
+| Confirmás el costo del envío o cargás la factura | Costo del envío (se paga aparte) o la factura | — |
+| Cancelás | Aviso con el motivo | — |
+| Arrepentimiento | Código de constancia AR-0001 | Aviso |
+| Devolución o contracargo en MP | — | ⚠️ Revisar |
+
+Todos aclaran: «Este mail es un comprobante de tu pedido, no una factura».
+
+## Tus datos en la página
+El pie muestra solo «© Kiosco Checkpoint», el WhatsApp y el horario. El nombre del titular, el CUIT y el domicilio aparecen en **Datos del vendedor**, **Términos** y **Privacidad**, cada uno a un toque. No se pueden esconder del todo: la Res. 270/2020 exige que el cliente pueda verlos antes de comprar, y ARCA pide el link de Data Fiscal en la página principal.
+
+## Seguridad
+**Lo cubre el sistema (probado):**
+- **Precios:** los calcula Cloudflare con la tienda publicada, no el navegador. Si cambiaste un precio mientras alguien tenía el carrito armado, no se crea el pedido: se le muestra el total nuevo.
+- **Mercado Pago:**
+  - cada pago se verifica con tu token;
+  - un pago no puede confirmar otro pedido;
+  - si el monto no coincide, el pedido queda en REVISAR;
+  - las devoluciones y los contracargos lo vuelven a REVISAR;
+  - no hay Rapipago ni Pago Fácil, que se acreditan días después;
+  - el link de pago vence a las 2 horas.
+- **Bots y acaparamiento:** captcha, hasta 30 unidades por producto, hasta 2 pedidos sin pagar por email y hasta 6 pedidos por hora por conexión.
+- **Panel:** 8 contraseñas mal desde la misma conexión la bloquean 15 minutos.
+- **Archivos:** solo fotos y videos; no se puede subir HTML ni SVG.
+- **Página:** tiene una política de seguridad (CSP) que limita desde dónde puede cargar cosas.
+- **Claves:** viven solo en Cloudflare.
+
+**Depende de vos:**
+- Confirmá las transferencias viendo la plata en tu cuenta, nunca por una captura.
+- Usá una contraseña de panel larga y única. Si se filtra, cambiala en Cloudflare.
+- Si se filtra el token de Mercado Pago, renová las credenciales en MP y pegá el nuevo.
+- Revisá el `CHECKLIST.md`, sobre todo el sello "S" de los juguetes y la facturación.
+
+## Si algo falla
+
+| Síntoma | Qué mirar |
+|---|---|
+| La página no abre o da error de certificado | El dominio todavía no apunta a GitHub, o falta **Enforce HTTPS** (Parte 2) |
+| El panel dice que entrás en modo local | El Worker no responde en `api.kioscocheckpoint.com.ar`: revisá las líneas `[[routes]]` de `wrangler.toml` (Parte 2, paso 6). Tocá **Cancelar** en la contraseña local: lo que cargues en modo local queda solo en tu navegador |
+| "No se pudo conectar" | `ALLOWED_ORIGIN` no coincide con la dirección de la página |
+| "La tienda todavía no está publicada" | Entrá al panel y tocá **Guardar y publicar** |
+| "Falta la base (DB)" | El binding de D1 tiene que llamarse exactamente `DB` |
+| No deja subir videos pesados | Falta el binding R2 `MEDIA` |
+| "domain is not verified" en el mail de prueba | Verificá el dominio en Resend y revisá que `MAIL_FROM` lo use |
+| "No pudimos verificar que no seas un robot" | La Site Key del panel y `TURNSTILE_SECRET` tienen que ser del mismo widget, y el widget tiene que tener tu dominio |
+| "Demasiadas contraseñas incorrectas" | Esperá 15 minutos |
+| Un pago llegó y el pedido no se confirmó | Cloudflare → Worker → **Logs**: buscá las líneas que empiezan con `PAGO` |
+| "No pudimos abrir Mercado Pago" | En el panel, **Mercado Pago → Probar Mercado Pago**: muestra el motivo exacto. El cliente también ve el detalle abajo del error y puede reintentar sin que se cree otro pedido. En Cloudflare → **Logs** está como `MP PREFERENCIA ERROR`. Causas comunes: el token pegado con un espacio de más, las credenciales de producción sin activar o un dato faltante en la cuenta de MP. El pedido queda reservado 2 horas y después libera el stock solo |
+| La publicación del Worker falla | Cloudflare → Worker → **Deployments** → la última → **View build log** |
+| Un video no se ve en Android | Es `.mov`: exportalo como MP4 y volvé a subirlo |
+
+**Estado al 18/12/2026:**
+
+- **Andando:** Worker, base, R2, captcha, token de MP, dominio y `api`.
+- **Nuevo en esta versión:** envíos en tres secciones (el envío nunca se cobra en la página), correo cerrado por WhatsApp, orden de fotos y muestras de mails y mensajes en el panel.
+- **Pendiente:** Enforce HTTPS (esperando el certificado de GitHub), verificar el dominio en Resend, cargar alias, zonas (con precio aproximado), productos y stock, activar las notificaciones y revisar el error al abrir Mercado Pago con **Probar Mercado Pago**.
+
+**Si alguna vez cambia la dirección del Worker:** cargá la nueva en el panel (caja **Mercado Pago**) y tocá **Descargar index.html nuevo**. Después reemplazá `docs/index.html` en GitHub.
