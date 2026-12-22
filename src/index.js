@@ -1,0 +1,1019 @@
+/* ═══════════════════════════════════════════════════════════════
+   Kiosco Checkpoint — Worker de Cloudflare
+   Bindings:  DB (D1, obligatorio) · MEDIA (R2, opcional: fotos y videos)
+   Secrets:   MP_ACCESS_TOKEN · ADMIN_PASSWORD · RESEND_API_KEY
+   Secret opcional: TURNSTILE_SECRET (captcha anti-bots de Cloudflare)
+   Text:      ALLOWED_ORIGIN · MAIL_FROM · MAIL_OWNER · ALIAS · RETIRO_TEXTO
+   Dominio:   api.kioscocheckpoint.com.ar (Settings → Domains & Routes → Custom domain)
+   Cron (opcional): cada 15 minutos → libera reservas vencidas aunque nadie entre
+   ═══════════════════════════════════════════════════════════════ */
+
+const H = 36e5, DIA = 864e5, AR = -3 * H;
+const TZ = 'America/Argentina/Buenos_Aires';
+const MAX_MEDIA = 60 * 1024 * 1024;
+const LOGO = 'https://kioscocheckpoint.com.ar/logo.png';   // logo de los mails
+const MAX_UNIDADES = 30;          // tope por producto en un pedido (evita que alguien acapare el stock)
+const MAX_PENDIENTES_EMAIL = 2;   // pedidos sin pagar a la vez por email
+
+/* ── BASE DE DATOS (se crea y se actualiza sola) ── */
+const TABLAS = {
+  pedidos: {
+    n: 'INTEGER PRIMARY KEY AUTOINCREMENT', numero: 'TEXT', creado: 'INTEGER', estado: 'TEXT', pago: 'TEXT',
+    nombre: 'TEXT', email: 'TEXT', tel: 'TEXT', entrega: 'TEXT', direccion: 'TEXT', notas: 'TEXT', items: 'TEXT',
+    subtotal: 'REAL', total: 'REAL', envio_costo: 'REAL DEFAULT 0', vence: 'INTEGER', retira_hasta: 'INTEGER',
+    entregado_en: 'INTEGER', factura: 'TEXT', nota: 'TEXT', mp_id: 'TEXT', reservado: 'INTEGER DEFAULT 0',
+    zona: 'TEXT', envio_cotizar: 'INTEGER DEFAULT 0', ip: 'TEXT', devuelto: 'REAL DEFAULT 0',
+    dni: 'TEXT', empresa: 'TEXT', fact: 'TEXT', modo: 'TEXT', seguimiento: 'TEXT', novedades: 'INTEGER DEFAULT 0', clave: 'TEXT'
+  },
+  stock: { id: 'TEXT PRIMARY KEY', qty: 'INTEGER' },
+  arrepentimientos: {
+    id: 'INTEGER PRIMARY KEY AUTOINCREMENT', codigo: 'TEXT', n: 'INTEGER', numero: 'TEXT', nombre: 'TEXT',
+    email: 'TEXT', motivo: 'TEXT', creado: 'INTEGER', estado: "TEXT DEFAULT 'nuevo'", nota: 'TEXT'
+  },
+  config: { k: 'TEXT PRIMARY KEY', v: 'TEXT', t: 'INTEGER' },
+  limites: { k: 'TEXT PRIMARY KEY', n: 'INTEGER', t: 'INTEGER' },
+  movs: { id: 'INTEGER PRIMARY KEY AUTOINCREMENT', t: 'INTEGER', prod: 'TEXT', delta: 'INTEGER', queda: 'INTEGER', motivo: 'TEXT', ref: 'TEXT' },
+  mails: { id: 'INTEGER PRIMARY KEY AUTOINCREMENT', t: 'INTEGER', para: 'TEXT', asunto: 'TEXT', ok: 'INTEGER', error: 'TEXT', ref: 'TEXT' },
+  gastos: { id: 'INTEGER PRIMARY KEY AUTOINCREMENT', fecha: 'TEXT', categoria: 'TEXT', detalle: 'TEXT', monto: 'REAL', creado: 'INTEGER' }
+};
+const INDICES = ['ix_numero ON pedidos(numero)', 'ix_estado ON pedidos(estado, vence)', 'ix_creado ON pedidos(creado)', 'ix_clave ON pedidos(clave)', 'ix_email ON pedidos(lower(email))', 'ix_movs_t ON movs(t)', 'ix_mails_t ON mails(t)', 'ix_gastos_f ON gastos(fecha)'];
+const ESQUEMA = JSON.stringify([TABLAS, INDICES]);
+let LISTA = false;
+/* Al arrancar alcanza con una consulta: solo si cambió la estructura se revisan las tablas.
+   Cada pedido hace su propia espera: en Workers, esperar la promesa de otro pedido puede dejarlo colgado */
+async function prep(env) { if (!env.DB || LISTA) return; await preparar(env); LISTA = true; }
+async function preparar(env) {
+  try { const r = await env.DB.prepare("SELECT v FROM config WHERE k = 'esquema'").first(); if (r && r.v === ESQUEMA) return; } catch (e) {}   // base nueva: todavía no hay tablas
+  const T = Object.entries(TABLAS);
+  await env.DB.batch(T.map(([t, cols]) => env.DB.prepare(`CREATE TABLE IF NOT EXISTS ${t} (${Object.entries(cols).map(([c, d]) => c + ' ' + d).join(', ')})`)));
+  await Promise.all(T.map(async ([t, cols]) => {
+    const { results } = await env.DB.prepare(`PRAGMA table_info(${t})`).all(), hay = new Set(results.map(r => r.name));
+    for (const [c, d] of Object.entries(cols)) if (!hay.has(c)) {
+      try { await env.DB.prepare(`ALTER TABLE ${t} ADD COLUMN ${c} ${d.replace('PRIMARY KEY AUTOINCREMENT', '').replace('PRIMARY KEY', '')}`).run(); }
+      catch (e) { if (!/duplicate column/i.test(e.message)) throw e; }   // otra copia del Worker la agregó al mismo tiempo
+    }
+  }));
+  await env.DB.batch([...INDICES.map(i => env.DB.prepare('CREATE INDEX IF NOT EXISTS ' + i)),
+    env.DB.prepare("INSERT INTO config (k, v, t) VALUES ('esquema', ?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v, t = excluded.t").bind(ESQUEMA, Date.now())]);
+}
+
+/* ── UTILIDADES ── */
+const esc = s => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const plata = n => (n < 0 ? '-' : '') + '$' + Math.abs(Math.round(n || 0)).toLocaleString('es-AR');
+const pad = n => String(n).padStart(4, '0');
+const fecha = ms => new Date(ms).toLocaleString('es-AR', { timeZone: TZ, weekday: 'long', day: 'numeric', month: 'long', hour: '2-digit', minute: '2-digit', hour12: false }) + ' hs';
+const emailOk = e => /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(e || '');
+function isoAR(ms) { const d = new Date(ms + AR); return d.toISOString().replace('Z', '-03:00'); }
+/* 72 horas hábiles: de lunes a sábado, el domingo no suma (hora argentina) */
+function habiles(desde, horas) {
+  let t = desde, c = 0;
+  while (c < horas) { const dia = new Date(t + AR).getUTCDay(); t += H; if (dia !== 0) c++; }
+  return t;
+}
+async function igual(a, b) {
+  const e = new TextEncoder();
+  const [x, y] = await Promise.all([crypto.subtle.digest('SHA-256', e.encode(a)), crypto.subtle.digest('SHA-256', e.encode(b))]);
+  const u = new Uint8Array(x), v = new Uint8Array(y); let r = 0;
+  for (let i = 0; i < u.length; i++) r |= u[i] ^ v[i];
+  return r === 0;
+}
+const ipDe = req => req.headers.get('CF-Connecting-IP') || 'sin-ip';
+/* Cuenta usos por clave en una ventana de tiempo. Devuelve false si se pasó del máximo. */
+async function limite(env, k, max, ms) {
+  const r = await env.DB.prepare(`INSERT INTO limites (k, n, t) VALUES (?1, 1, ?2) ON CONFLICT(k) DO UPDATE SET
+    n = CASE WHEN ?2 - limites.t > ?3 THEN 1 ELSE limites.n + 1 END, t = CASE WHEN ?2 - limites.t > ?3 THEN ?2 ELSE limites.t END RETURNING n`).bind(k, Date.now(), ms).first();
+  return r.n <= max;
+}
+async function bloqueado(env, k, max, ms) { const r = await env.DB.prepare('SELECT n, t FROM limites WHERE k = ?').bind(k).first(); return !!(r && Date.now() - r.t <= ms && r.n >= max); }
+/* Admin: 8 contraseñas mal en 15 minutos desde la misma IP → bloqueo de 15 minutos */
+async function esAdmin(req, env) {
+  const k = 'adm:' + ipDe(req);
+  if (await bloqueado(env, k, 8, 15 * 60e3)) return 'bloqueado';
+  const ok = !!env.ADMIN_PASSWORD && !!req.headers.get('X-Admin') && await igual(req.headers.get('X-Admin'), env.ADMIN_PASSWORD);
+  if (!ok) await limite(env, k, 1e6, 15 * 60e3);
+  return ok;
+}
+const parse = p => p && Object.assign(p, { items: JSON.parse(p.items || '[]') });
+
+/* ── CORS ── */
+function origenes(env) { return String(env.ALLOWED_ORIGIN || '').split(',').map(s => s.trim().replace(/\/$/, '')).filter(Boolean); }
+function cors(req, env) {
+  const o = req.headers.get('Origin') || '', L = origenes(env);
+  return {
+    'Access-Control-Allow-Origin': !L.length ? '*' : (L.includes(o) ? o : L[0]),
+    'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
+    'Access-Control-Allow-Headers': 'Content-Type, X-Admin, X-Sid',
+    'Access-Control-Max-Age': '86400', 'Vary': 'Origin'
+  };
+}
+const J = (req, env, data, status = 200) => new Response(JSON.stringify(data), { status, headers: { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', ...cors(req, env) } });
+
+/* ── CONFIG (productos, precios, textos, fotos) ── */
+async function leerConfig(env) {
+  const r = await env.DB.prepare("SELECT v, t FROM config WHERE k='tienda'").first();
+  if (!r) return null;
+  try { return JSON.parse(r.v); } catch (e) { return null; }
+}
+
+/* ── STOCK ── */
+function agrupar(items) { const a = {}; items.forEach(i => { a[i.id] = (a[i.id] || 0) + i.quantity; }); return a; }
+/* Descuenta todo junto. Si algo no alcanza, devuelve lo descontado y avisa cuál */
+async function reservar(env, items) {
+  const a = Object.entries(agrupar(items)), ids = a.map(x => x[0]);
+  const r = await env.DB.batch([...a.map(([id, q]) => env.DB.prepare('UPDATE stock SET qty = qty - ?2 WHERE id = ?1 AND qty IS NOT NULL AND qty >= ?2').bind(id, q)),
+    env.DB.prepare(`SELECT id, qty FROM stock WHERE qty IS NOT NULL AND id IN (${ids.map(() => '?').join(',')})`).bind(...ids)]);
+  const queda = {}; r[a.length].results.forEach(x => { queda[x.id] = x.qty; });
+  const falta = a.findIndex(([id], k) => !r[k].meta.changes && id in queda);
+  if (falta < 0) return { ok: true, queda };
+  const hechos = a.filter((x, k) => r[k].meta.changes);
+  if (hechos.length) await env.DB.batch(hechos.map(([id, q]) => env.DB.prepare('UPDATE stock SET qty = qty + ? WHERE id = ? AND qty IS NOT NULL').bind(q, id)));
+  return { ok: false, error: 'sin_stock', id: a[falta][0], disponible: Math.max(0, queda[a[falta][0]]) };
+}
+/* Historial de stock: cada entrada y salida, con el motivo y el pedido */
+const MOV = 'INSERT INTO movs (t, prod, delta, queda, motivo, ref) VALUES (?1, ?2, ?3, (SELECT qty FROM stock WHERE id = ?2), ?4, ?5)';
+const sqlMovs = (env, items, signo, motivo, ref) => Object.entries(agrupar(items)).map(([id, q]) => env.DB.prepare(MOV).bind(Date.now(), id, signo * q, motivo, ref || null));
+async function movs(env, items, signo, motivo, ref) { try { await env.DB.batch(sqlMovs(env, items, signo, motivo, ref)); } catch (e) { console.log('MOV error', e.message); } }
+async function liberar(env, items, motivo, ref) {
+  await env.DB.batch([...Object.entries(agrupar(items)).map(([id, q]) => env.DB.prepare('UPDATE stock SET qty = qty + ? WHERE id = ? AND qty IS NOT NULL').bind(q, id)), ...sqlMovs(env, items, 1, motivo || 'Stock liberado', ref)]);
+}
+async function forzar(env, items, motivo, ref) {
+  await env.DB.batch([...Object.entries(agrupar(items)).map(([id, q]) => env.DB.prepare('UPDATE stock SET qty = MAX(qty - ?, 0) WHERE id = ? AND qty IS NOT NULL').bind(q, id)), ...sqlMovs(env, items, -1, motivo || 'Descuento forzado', ref)]);
+}
+/* Cierra un pedido y devuelve su stock en una sola operación: todo o nada, y una sola vez aunque lleguen dos pedidos juntos */
+async function cerrarYLiberar(env, p, estado, motivo, extra) {
+  const si = ' AND EXISTS (SELECT 1 FROM pedidos WHERE n = ? AND estado = ? AND reservado = 1)', L = [];
+  for (const [id, q] of Object.entries(agrupar(p.items))) {
+    L.push(env.DB.prepare('UPDATE stock SET qty = qty + ? WHERE id = ? AND qty IS NOT NULL' + si).bind(q, id, p.n, p.estado));
+    L.push(env.DB.prepare('INSERT INTO movs (t, prod, delta, queda, motivo, ref) SELECT ?, ?, ?, (SELECT qty FROM stock WHERE id = ?), ?, ? WHERE 1 = 1' + si).bind(Date.now(), id, q, id, motivo, p.numero, p.n, p.estado));
+  }
+  const x = extra || { devuelto: p.devuelto || 0, nota: p.nota };
+  L.push(env.DB.prepare('UPDATE pedidos SET estado = ?, reservado = 0, devuelto = ?, nota = ? WHERE n = ? AND estado = ?').bind(estado, x.devuelto || 0, x.nota ?? null, p.n, p.estado));
+  const r = await env.DB.batch(L);
+  return r[r.length - 1].meta.changes === 1;
+}
+/* Reservas vencidas → el stock vuelve solo */
+const VENCIDAS = "SELECT * FROM pedidos WHERE estado = 'pendiente' AND vence IS NOT NULL AND vence < ?";
+async function vencer(env, filas) { for (const p of filas) await cerrarYLiberar(env, parse(p), 'vencido', 'Reserva vencida'); }
+async function barrer(env) { await vencer(env, (await env.DB.prepare(VENCIDAS).bind(Date.now()).all()).results); }
+/* Limpieza: la hace el cron, así nadie la espera */
+async function limpiar(env) {
+  await env.DB.batch([env.DB.prepare('DELETE FROM limites WHERE t < ?').bind(Date.now() - DIA), env.DB.prepare('DELETE FROM mails WHERE t < ?').bind(Date.now() - 180 * DIA)]);
+}
+
+/* ── MAILS (Resend) ── */
+async function registrarMail(env, para, asunto, ok, error, ref) {
+  try { if (env.DB) await env.DB.prepare('INSERT INTO mails (t, para, asunto, ok, error, ref) VALUES (?, ?, ?, ?, ?, ?)').bind(Date.now(), String(para || ''), asunto, ok ? 1 : 0, error || null, ref || null).run(); } catch (e) {}
+}
+async function mail(env, to, asunto, html, ref) {
+  const m = await enviarMail(env, to, asunto, html);
+  await registrarMail(env, to, asunto, m.ok, m.error, ref);
+  return m;
+}
+async function enviarMail(env, to, asunto, html) {
+  if (!env.RESEND_API_KEY || !env.MAIL_FROM) return { ok: false, error: 'Faltan RESEND_API_KEY o MAIL_FROM' };
+  if (!emailOk(to)) return { ok: false, error: 'Email inválido: ' + to };
+  try {
+    const r = await fetch('https://api.resend.com/emails', {
+      method: 'POST',
+      headers: { Authorization: 'Bearer ' + env.RESEND_API_KEY, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ from: env.MAIL_FROM, to: [to], subject: asunto, html, reply_to: env.MAIL_OWNER || undefined })
+    });
+    if (r.ok) return { ok: true };
+    const j = await r.json().catch(() => ({}));
+    console.log('MAIL ERROR', to, r.status, JSON.stringify(j));
+    return { ok: false, error: j.message || ('Resend respondió ' + r.status) };
+  } catch (e) { return { ok: false, error: 'No se pudo contactar a Resend' }; }
+}
+/* Diseño tipo comprobante: logo, N° de orden, cliente, entrega, pago, detalle y totales */
+const K = { fondo: '#000000', card: '#07100a', caja: '#0e1c0b', linea: '#1f3a19', verde: '#39ff14', texto: '#e6ffe0', gris: '#9fb59a' };
+const ESTADO_TXT = { pendiente: 'Pendiente de pago', confirmado: 'Pago confirmado', armado: 'En preparación', listo: 'Listo', entregado: 'Entregado', cancelado: 'Cancelado', vencido: 'Reserva vencida', revisar: 'En revisión' };
+const fechaCorta = ms => new Date(ms).toLocaleString('es-AR', { timeZone: TZ, day: '2-digit', month: '2-digit', year: 'numeric', hour: '2-digit', minute: '2-digit', hour12: false }) + ' hs';
+function marca(cfg) {
+  const c = cfg || {}, L = c.legal || {};
+  return { nombre: c.nombre || 'Kiosco Checkpoint', wa: c.whatsapp || '', ig: c.instagram || '', dom: L.domicilio || '', hor: L.horario || '', web: L.dominio ? 'https://' + L.dominio : '', email: L.email || '' };
+}
+function plantilla(titulo, cuerpo, cfg, previa) {
+  const m = marca(cfg);
+  const links = [m.wa ? `<a href="https://wa.me/${esc(m.wa)}" style="color:${K.verde};text-decoration:none;font-weight:bold">WhatsApp</a>` : '',
+    m.ig ? `<a href="https://instagram.com/${esc(m.ig)}" style="color:${K.verde};text-decoration:none;font-weight:bold">@${esc(m.ig)}</a>` : '',
+    m.web ? `<a href="${esc(m.web)}" style="color:${K.verde};text-decoration:none;font-weight:bold">${esc(m.web.replace('https://', ''))}</a>` : ''].filter(Boolean).join(' &nbsp;·&nbsp; ');
+  return `<!DOCTYPE html><html lang="es"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="color-scheme" content="dark"><title>${esc(titulo)}</title></head>
+<body style="margin:0;padding:0;background:${K.fondo};font-family:Arial,Helvetica,sans-serif;-webkit-text-size-adjust:100%">
+<div style="display:none;max-height:0;overflow:hidden;opacity:0">${esc(previa || titulo)}</div>
+<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="background:${K.fondo};padding:20px 10px"><tr><td align="center">
+<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="max-width:560px;background:${K.card};border:3px solid ${K.verde};border-radius:22px">
+<tr><td style="padding:24px 22px 4px;text-align:center">
+<img src="${LOGO}" width="120" height="120" alt="${esc(m.nombre)}" style="display:block;margin:0 auto 10px;border:0;width:120px;height:120px">
+<h1 style="color:#ffffff;font-size:24px;line-height:1.25;margin:0">${titulo}</h1></td></tr>
+<tr><td style="padding:10px 22px 22px;color:${K.texto};font-size:15px;line-height:1.55">${cuerpo}</td></tr>
+<tr><td style="padding:16px 22px 22px;border-top:1px solid ${K.linea};text-align:center;color:${K.gris};font-size:12px;line-height:1.6">
+<b style="color:#ffffff">${esc(m.nombre)}</b>${m.dom ? '<br>' + esc(m.dom) : ''}${m.hor ? '<br>' + esc(m.hor) : ''}${links ? '<br>' + links : ''}
+<br><br>Este mail es un comprobante de tu pedido, no una factura.</td></tr></table>
+</td></tr></table></body></html>`;
+}
+const caja = t => `<div style="background:${K.caja};border:1px solid ${K.linea};border-radius:14px;padding:12px 14px;margin:12px 0">${t}</div>`;
+const etiqueta = t => `<div style="color:${K.gris};font-size:11px;letter-spacing:1px;text-transform:uppercase;margin-bottom:3px">${t}</div>`;
+/* Cabecera del comprobante: N° de orden, fecha y estado */
+function num(p) {
+  return `<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="background:${K.caja};border:1px solid ${K.linea};border-radius:14px;margin:12px 0"><tr>
+<td style="padding:12px 14px">${etiqueta('Comprobante de pedido')}<div style="color:${K.verde};font-size:26px;font-weight:bold;line-height:1.1">${esc(p.numero)}</div>
+<div style="color:${K.gris};font-size:12px;margin-top:3px">${fechaCorta(p.creado)}</div></td>
+<td align="right" style="padding:12px 14px"><span style="display:inline-block;background:${p.estado === 'cancelado' || p.estado === 'revisar' ? '#3a0f0f' : K.verde};color:${p.estado === 'cancelado' || p.estado === 'revisar' ? '#ff9a9a' : '#000'};font-weight:bold;font-size:12px;padding:6px 12px;border-radius:50px;white-space:nowrap">${esc(ESTADO_TXT[p.estado] || p.estado)}</span></td></tr></table>`;
+}
+function envioTxt(p) {
+  if (p.entrega === 'retiro') return '';
+  if (!p.envio_cotizar) return plata(p.envio_costo) + ' · se paga aparte';
+  return p.entrega === 'correo' ? 'a cotizar por WhatsApp' : p.envio_costo > 0 ? 'aprox. ' + plata(p.envio_costo) + ' · se confirma por WhatsApp' : 'a confirmar por WhatsApp';
+}
+const pagoTxt = p => p.pago === 'mp' ? 'Mercado Pago' : p.pago === 'whatsapp' ? 'A coordinar por WhatsApp' : 'Transferencia';
+function entregaTxt(p, cfg) {
+  if (p.entrega === 'envio') return 'Envío por moto (AMBA)<br>' + esc(p.direccion) + (p.zona ? '<br><span style="color:' + K.gris + '">Zona: ' + esc(p.zona) + '</span>' : '');
+  if (p.entrega === 'correo') return 'Envío por correo' + (p.modo ? ' a ' + esc(p.modo) : '') + '<br>' + esc(p.direccion);
+  const m = marca(cfg);
+  return 'Retiro en el kiosco' + (m.dom ? '<br>' + esc(m.dom) : '') + (m.hor ? '<br><span style="color:' + K.gris + '">' + esc(m.hor) + '</span>' : '');
+}
+/* Datos del cliente, entrega y pago en dos columnas */
+function datos(p, cfg) {
+  const pago = pagoTxt(p) + '<br><span style="color:' + K.gris + '">' + (['pendiente', 'vencido'].includes(p.estado) ? 'Pendiente' : p.estado === 'cancelado' ? 'Cancelado' : p.estado === 'revisar' ? 'En revisión' : 'Acreditado') + (p.mp_id ? ' · Op. ' + esc(p.mp_id) : '') + '</span>';
+  const celda = (t, c) => `<td valign="top" width="50%" style="padding:12px 14px;color:${K.texto};font-size:14px;line-height:1.45">${etiqueta(t)}${c}</td>`;
+  return `<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="background:${K.caja};border:1px solid ${K.linea};border-radius:14px;margin:12px 0">
+<tr>${celda('Cliente', esc(p.nombre) + '<br><span style="color:' + K.gris + '">' + esc(p.email) + (p.tel ? '<br>' + esc(p.tel) : '') + (p.dni ? '<br>DNI ' + esc(p.dni) : '') + (p.empresa ? '<br>' + esc(p.empresa) : '') + '</span>')}${celda('Entrega', entregaTxt(p, cfg))}</tr>
+<tr>${celda('Pago', pago)}${celda('Total', '<span style="color:' + K.verde + ';font-size:20px;font-weight:bold">' + plata(p.total) + '</span>' + (p.entrega !== 'retiro' ? '<br><span style="color:' + K.gris + '">+ envío aparte</span>' : ''))}</tr></table>`;
+}
+/* Detalle de productos y totales */
+function resumen(p) {
+  const th = t => `<td style="padding:8px 0;border-bottom:1px solid ${K.linea};color:${K.gris};font-size:11px;letter-spacing:1px;text-transform:uppercase">${t}</td>`;
+  const filas = p.items.map(i => {
+    const nom = i.color && i.title.endsWith('(' + i.color + ')') ? i.title.slice(0, -(i.color.length + 3)) : i.title;
+    return `<tr><td style="padding:9px 6px 9px 0;border-bottom:1px solid ${K.linea};color:#ffffff;font-size:14px">${esc(nom)}${i.color ? '<br><span style="color:' + K.gris + ';font-size:12px">Color: ' + esc(i.color) + '</span>' : ''}${i.apedido ? '<br><span style="color:#ffc069;font-size:12px">A pedido: ' + esc(i.apedido) + '</span>' : ''}</td>
+<td align="center" style="padding:9px 4px;border-bottom:1px solid ${K.linea};color:${K.texto};font-size:14px">${i.quantity}</td>
+<td align="right" style="padding:9px 4px;border-bottom:1px solid ${K.linea};color:${K.gris};font-size:13px;white-space:nowrap">${plata(i.unit_price)}</td>
+<td align="right" style="padding:9px 0 9px 4px;border-bottom:1px solid ${K.linea};color:#ffffff;font-size:14px;white-space:nowrap">${plata(i.quantity * i.unit_price)}</td></tr>`;
+  }).join('');
+  const sub = p.items.reduce((a, i) => a + i.quantity * i.unit_price, 0), aj = (p.subtotal || sub) - sub;
+  const linea = (t, v) => `<tr><td colspan="3" align="right" style="padding:5px 4px;color:${K.gris};font-size:13px">${t}</td><td align="right" style="padding:5px 0;color:${K.texto};font-size:13px;white-space:nowrap">${v}</td></tr>`;
+  return `<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="margin:6px 0 4px">
+<tr>${th('Producto')}<td align="center" style="padding:8px 0;border-bottom:1px solid ${K.linea};color:${K.gris};font-size:11px;letter-spacing:1px">CANT.</td><td align="right" style="padding:8px 0;border-bottom:1px solid ${K.linea};color:${K.gris};font-size:11px;letter-spacing:1px">PRECIO</td><td align="right" style="padding:8px 0;border-bottom:1px solid ${K.linea};color:${K.gris};font-size:11px;letter-spacing:1px">SUBTOTAL</td></tr>
+${filas}
+${linea('Subtotal productos', plata(sub))}
+${Math.abs(aj) > 0.5 ? linea(aj < 0 ? 'Descuento por forma de pago' : 'Recargo por forma de pago', plata(aj)) : ''}
+${p.entrega !== 'retiro' ? linea((p.entrega === 'correo' ? 'Envío por correo' : 'Envío por moto') + (p.zona && p.entrega === 'envio' ? ' (' + esc(p.zona) + ')' : ''), envioTxt(p)) : ''}
+<tr><td colspan="3" align="right" style="padding:12px 4px 4px;border-top:2px dashed ${K.linea};color:${K.verde};font-size:17px;font-weight:bold">TOTAL</td>
+<td align="right" style="padding:12px 0 4px;border-top:2px dashed ${K.linea};color:${K.verde};font-size:22px;font-weight:bold;white-space:nowrap">${plata(p.total)}</td></tr>
+${p.entrega !== 'retiro' ? `<tr><td colspan="4" align="right" style="padding:2px 0 0;color:${K.gris};font-size:12px">El envío no está incluido: se paga aparte.</td></tr>` : ''}</table>`;
+}
+/* Comprobante completo */
+const recibo = (p, cfg) => num(p) + datos(p, cfg) + resumen(p) + (p.fact ? caja(etiqueta('Datos de facturación') + esc(p.fact)) : '');
+/* Seguimiento del correo: si es un link se abre; si es un número, se muestra para copiar */
+function segTxt(p, cfg) {
+  if (!p.seguimiento) return '';
+  const emp = (cfg && cfg.envios && cfg.envios.correo && cfg.envios.correo.empresa) || 'el correo';
+  if (/^https:\/\//i.test(p.seguimiento)) return boton('Seguir mi envío', p.seguimiento);
+  return caja(etiqueta('Seguimiento') + `N° <b style="color:${K.verde};font-size:18px">${esc(p.seguimiento)}</b><br><span style="color:${K.gris}">Buscalo en la página de ${esc(emp)} con ese número. Puede tardar unas horas en aparecer.</span>`);
+}
+function aliasTxt(env, cfg) { const al = env.ALIAS || (cfg && cfg.alias) || ''; return al ? `<br>Alias: <b style="color:${K.verde};font-size:17px">${esc(al)}</b>` : ''; }
+const boton = (texto, url) => `<div style="text-align:center;margin:16px 0 4px"><a href="${esc(url)}" style="display:inline-block;background:${K.verde};color:#000;font-weight:bold;font-size:15px;padding:13px 22px;border-radius:50px;text-decoration:none">${texto}</a></div>`;
+
+function mailCliente(env, p, tipo, extra, cfg) {
+  const m = marca(cfg), R = { asunto: '', html: '', previa: '' };
+  const wa = m.wa ? boton('Escribinos por WhatsApp', `https://wa.me/${m.wa}?text=${encodeURIComponent('Hola! Mi pedido es el ' + p.numero)}`) : '';
+  const hola = `<p style="margin:4px 0 0">Hola <b>${esc(p.nombre.split(' ')[0])}</b>,</p>`;
+  switch (tipo) {
+    case 'nuevo': {
+      const envNota = p.entrega === 'envio' ? `<br><br>🛵 El envío (${envioTxt(p)}) lo coordinamos por WhatsApp y se paga aparte.` : '';
+      const pasos = p.pago === 'mp'
+        ? 'Completá el pago en Mercado Pago. Cuando se apruebe, el pedido se confirma solo y te avisamos por mail.' + envNota
+        : p.pago === 'whatsapp'
+          ? `Mandanos el pedido por WhatsApp (el mensaje ya viene armado): te pasamos el costo del envío y pagás cuando lo aceptás.<br><span style="color:${K.gris}">Te reservamos el stock hasta el ${fecha(p.vence)}.</span>`
+          : `1. Transferí <b style="color:${K.verde}">${plata(p.total)}</b>.${aliasTxt(env, cfg)}<br>2. Mandanos el comprobante por WhatsApp con tu N° de orden.<br><span style="color:${K.gris}">Te reservamos el stock hasta el ${fecha(p.vence)}.</span>` + envNota;
+      R.asunto = `Recibimos tu pedido ${p.numero}`; R.previa = `Pedido ${p.numero} por ${plata(p.total)}: te contamos cómo seguir.`;
+      R.html = `${hola}<p style="margin:6px 0 0">¡Gracias por tu compra! Este es el comprobante de tu pedido.</p>${recibo(p, cfg)}${caja(etiqueta('Cómo seguir') + pasos)}${p.pago === 'mp' && p.entrega === 'retiro' ? '' : wa}`;
+      R.titulo = '¡Recibimos tu pedido!'; break;
+    }
+    case 'confirmado':
+      R.asunto = `Confirmamos tu pedido ${p.numero}`; R.previa = 'Ya recibimos tu pago. Ahora lo preparamos.';
+      R.titulo = 'Pago confirmado ✅';
+      R.html = `${hola}<p style="margin:6px 0 0">Ya recibimos tu pago. Ahora preparamos tu pedido y te avisamos cuando esté ${p.entrega !== 'retiro' ? 'despachado' : 'listo para retirar'}.</p>${recibo(p, cfg)}${p.entrega !== 'retiro' ? caja(etiqueta('Envío') + 'Te escribimos por WhatsApp para coordinar el envío (' + envioTxt(p) + ').') + wa : ''}`; break;
+    case 'armado':
+      R.asunto = `Estamos armando tu pedido ${p.numero}`; R.previa = 'Tu pedido ya está en preparación.';
+      R.titulo = 'Estamos armando tu pedido 📦';
+      R.html = `${hola}<p style="margin:6px 0 0">Tu pedido ya está en preparación. Te avisamos apenas esté ${p.entrega !== 'retiro' ? 'despachado' : 'listo para retirar'}.</p>${num(p)}${datos(p, cfg)}`; break;
+    case 'listo':
+      if (p.entrega !== 'retiro') {
+        R.asunto = `Despachamos tu pedido ${p.numero}`; R.previa = 'Tu pedido ya está en camino.'; R.titulo = 'Despachamos tu pedido 🛵';
+        R.html = `${hola}<p style="margin:6px 0 0">Tu pedido ya salió: ${esc(p.direccion)}.</p>${segTxt(p, cfg)}${num(p)}${datos(p, cfg)}${wa}`;
+      } else {
+        R.asunto = `Tu pedido ${p.numero} está listo para retirar`; R.previa = 'Ya podés pasar a buscarlo.'; R.titulo = 'Tu pedido está listo 🎉';
+        R.html = `${hola}<p style="margin:6px 0 0">Ya podés pasar a buscarlo. Mostrá tu N° de orden al retirar.${cfg && cfg.envios && cfg.envios.retiro && cfg.envios.retiro.tercero ? ' También podés mandar a alguien o a un cadete con ese número.' : ''}</p>${num(p)}${caja(etiqueta('Retiro') + `Tenés <b>72 horas hábiles</b> (de lunes a sábado; el domingo no cuenta).<br>Podés retirarlo hasta el <b style="color:${K.verde}">${fecha(p.retira_hasta)}</b>.${env.RETIRO_TEXTO ? '<br><br>' + esc(env.RETIRO_TEXTO) : m.dom ? '<br><br>' + esc(m.dom) + (m.hor ? ' · ' + esc(m.hor) : '') : ''}`)}${wa}`;
+      }
+      break;
+    case 'seguimiento':
+      R.asunto = `Seguimiento de tu pedido ${p.numero}`; R.previa = 'Te dejamos el número para seguir el envío.'; R.titulo = 'Seguí tu envío 📦';
+      R.html = `${hola}<p style="margin:6px 0 0">Ya tenemos el seguimiento de tu envío.</p>${segTxt(p, cfg)}${num(p)}${datos(p, cfg)}${wa}`; break;
+    case 'entregado':
+      R.asunto = `¡Gracias por tu compra! Pedido ${p.numero}`; R.previa = 'Tu pedido figura como entregado.'; R.titulo = '¡Gracias por tu compra! 💚';
+      R.html = `${hola}<p style="margin:6px 0 0">Tu pedido figura como entregado. ¡Que lo disfrutes!</p>${recibo(p, cfg)}${p.factura ? caja(etiqueta('Factura') + facturaHtml(p.factura)) : ''}<p style="color:${K.gris};font-size:13px">Si te arrepentiste, tenés 10 días corridos para usar el <b>Botón de arrepentimiento</b> de la página, con tu N° de orden y este email.</p>`; break;
+    case 'cancelado':
+      R.asunto = `Cancelamos tu pedido ${p.numero}`; R.previa = 'Tu pedido fue cancelado.'; R.titulo = 'Cancelamos tu pedido';
+      R.html = `${hola}<p style="margin:6px 0 0">Tu pedido fue cancelado.</p>${num(p)}${extra ? caja(etiqueta('Motivo') + esc(extra)) : ''}${p.devuelto > 0 ? caja(etiqueta('Devolución') + `Te devolvimos <b style="color:${K.verde}">${plata(p.devuelto)}</b> por Mercado Pago. Si pagaste con tarjeta, puede tardar unos días hábiles en verse en tu resumen; con dinero en cuenta vuelve enseguida.`) : '<p>Si ya habías pagado, escribinos y te devolvemos el dinero por el mismo medio.</p>'}<p>Si fue un error, podés hacer un pedido nuevo cuando quieras.</p>${wa}`; break;
+    case 'envio': {
+      const pagado = !['pendiente', 'vencido'].includes(p.estado);
+      R.asunto = `Envío confirmado — pedido ${p.numero}`; R.previa = `El envío cuesta ${plata(p.envio_costo)}.`; R.titulo = 'Envío confirmado 🛵';
+      R.html = `${hola}<p style="margin:6px 0 0">Confirmamos el costo del envío de tu pedido.</p>${recibo(p, cfg)}${caja(etiqueta('Envío') + `Costo del envío: <b style="color:${K.verde}">${plata(p.envio_costo)}</b> (se paga aparte).` + (pagado ? '' : `<br>Total a pagar con el envío: <b style="color:${K.verde}">${plata(p.total + p.envio_costo)}</b>.${aliasTxt(env, cfg)}<br>Mandanos el comprobante por WhatsApp con tu N° de orden.`))}${wa}`; break;
+    }
+    case 'factura':
+      R.asunto = `Factura de tu pedido ${p.numero}`; R.previa = 'Te dejamos la factura de tu compra.'; R.titulo = 'Tu factura 🧾';
+      R.html = `${hola}<p style="margin:6px 0 0">Te dejamos la factura de tu compra.</p>${num(p)}${caja(etiqueta('Factura') + facturaHtml(p.factura))}`; break;
+  }
+  R.html = plantilla(R.titulo, R.html, cfg, R.previa);
+  return R;
+}
+function facturaHtml(f) { return /^https?:\/\//i.test(f) ? `<a href="${esc(f)}" style="color:${K.verde};font-weight:bold">Ver factura</a>` : `N° <b>${esc(f)}</b>`; }
+async function avisar(env, p, tipo, extra, conf) { const cfg = conf || await leerConfig(env); const m = mailCliente(env, p, tipo, extra, cfg); return mail(env, p.email, m.asunto, m.html, p.numero); }
+async function avisarDueno(env, asunto, cuerpo, conf) { if (env.MAIL_OWNER) await mail(env, env.MAIL_OWNER, asunto, plantilla(asunto, cuerpo, conf || await leerConfig(env))); }
+
+/* ── NOTIFICACIONES AL CELULAR (app ntfy) ── */
+async function leerPrivado(env, k) { const r = await env.DB.prepare('SELECT v FROM config WHERE k = ?').bind(k).first(); try { return r ? JSON.parse(r.v) : null; } catch (e) { return null; } }
+async function guardarPrivado(env, k, v) { await env.DB.prepare('INSERT INTO config (k, v, t) VALUES (?, ?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v, t = excluded.t').bind(k, JSON.stringify(v), Date.now()).run(); }
+/* ── EDICIÓN DE A UNO: un solo panel puede cambiar cosas a la vez ── */
+const VERSION = "SELECT json_extract(v, '$.v') AS v, json_extract(v, '$.nv') AS nv, t FROM config WHERE k = 'tienda'";
+const verDe = f => f ? { v: Number(f.v) || 0, nv: Number(f.nv) || 1 } : { v: 0, nv: 0 };
+const LOCK_MS = 75000;   // sin latido durante este tiempo, el lugar queda libre
+async function candado(env, req, b) {
+  const sid = String(b.sid || '').slice(0, 64), ahora = Date.now();
+  if (!sid) return { ok: false, error: 'Falta la sesión' };
+  const L = await leerPrivado(env, 'lock'), libre = !L || !L.sid || ahora - (L.t || 0) > LOCK_MS || L.sid === sid;
+  if (b.accion === 'soltar') { if (L && L.sid === sid) await guardarPrivado(env, 'lock', { sid: '', t: 0 }); return { ok: true }; }
+  if (b.accion === 'latido') { if (!L || L.sid !== sid) return { ok: false, perdido: true, quien: L && L.sid && ahora - L.t <= LOCK_MS ? { disp: L.disp, t: L.t } : null }; const r = await env.DB.batch([env.DB.prepare("UPDATE config SET v = json_set(v, '$.t', ?1), t = ?1 WHERE k = 'lock' AND json_extract(v, '$.sid') = ?2").bind(ahora, sid), env.DB.prepare(VERSION)]);
+    return { ok: true, ...verDe(r[1].results[0]) }; }
+  if (!libre && !b.forzar) return { ok: false, ocupado: true, disp: L.disp, t: L.t, desde: L.desde };
+  const nuevo = { sid, t: ahora, desde: libre && L && L.sid === sid ? L.desde : ahora, disp: String(b.disp || 'Otro dispositivo').slice(0, 80) };
+  await guardarPrivado(env, 'lock', nuevo);
+  return { ok: true, tomado: !libre };
+}
+async function tengoCandado(env, req) {
+  const sid = req.headers.get('X-Sid'); if (!sid) return true;   // paneles viejos sin sesión: se controla con la versión
+  const L = await leerPrivado(env, 'lock');
+  return !L || !L.sid || Date.now() - (L.t || 0) > LOCK_MS || L.sid === sid;
+}
+const OCUPADO = { ok: false, error: 'ocupado', detalle: 'Otro panel está editando. Este quedó en modo solo lectura.' };
+
+async function avisarCelu(env, tipo, titulo, mensaje, prioridad) {
+  try {
+    const c = await leerPrivado(env, 'push');
+    if (!c || !c.topic || c.on === false || (c.eventos && c.eventos[tipo] === false)) return { ok: false, error: 'apagado' };
+    const r = await fetch('https://ntfy.sh/', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ topic: c.topic, title: titulo, message: mensaje, priority: prioridad || 4, tags: ['shopping_cart'], click: 'https://kioscocheckpoint.com.ar/' }) });
+    if (!r.ok) console.log('PUSH error', r.status);
+    return { ok: r.ok };
+  } catch (e) { console.log('PUSH error', e.message); return { ok: false, error: e.message }; }
+}
+
+/* ── PEDIDOS ── */
+/* Captcha Turnstile: si TURNSTILE_SECRET está cargado, sin captcha válido no hay pedido */
+async function captchaOk(env, token, ip) {
+  if (!env.TURNSTILE_SECRET) return true;
+  if (!token || String(token).length > 2048) return false;
+  try {
+    const r = await fetch('https://challenges.cloudflare.com/turnstile/v0/siteverify', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ secret: env.TURNSTILE_SECRET, response: String(token), remoteip: ip })
+    });
+    const j = await r.json();
+    if (!j.success) console.log('CAPTCHA rechazado', JSON.stringify(j['error-codes'] || []));
+    return !!j.success;
+  } catch (e) { console.log('CAPTCHA sin respuesta'); return false; }
+}
+
+async function crearPedido(req, env, ctx) {
+  const ip = ipDe(req);
+  let b; try { b = await req.json(); } catch (e) { return { ok: false, error: 'Datos inválidos' }; }
+  if (!b || typeof b !== 'object') return { ok: false, error: 'Datos inválidos' };
+  /* Si se cortó la conexión y el cliente reintenta, se le devuelve el mismo pedido: nunca se duplica */
+  const clave = /^[\w-]{16,64}$/.test(b.clave || '') ? b.clave : null;
+  const mail1 = String(b.email || '').trim().slice(0, 160).toLowerCase();
+  const [cupo, muchos, filas, ya] = await Promise.all([limite(env, 'pedi:' + ip, 30, H), bloqueado(env, 'ped:' + ip, 6, H),
+    env.DB.prepare("SELECT k, v FROM config WHERE k IN ('tienda', 'costos')").all(),
+    clave ? env.DB.prepare('SELECT numero, total, vence, envio_cotizar FROM pedidos WHERE clave = ? AND lower(email) = ?').bind(clave, mail1).first() : null, barrer(env)]);
+  if (ya) return { ok: true, numero: ya.numero, total: ya.total, vence: ya.vence, cotizar: !!ya.envio_cotizar };
+  if (!cupo || muchos) return { ok: false, error: 'Hiciste muchos pedidos seguidos. Esperá un rato o escribinos por WhatsApp.' };
+  if (!(await captchaOk(env, b.captcha, ip))) return { ok: false, error: 'captcha' };
+  const nombre = String(b.nombre || '').trim().slice(0, 120), email = String(b.email || '').trim().slice(0, 160);
+  const entrega = ['envio', 'correo'].includes(b.entrega) ? b.entrega : 'retiro';
+  let pago = entrega === 'correo' ? 'whatsapp' : b.pago === 'mp' ? 'mp' : 'transferencia';   // correo/interior: se cierra por WhatsApp
+  if (!nombre) return { ok: false, error: 'Falta el nombre' };
+  if (!emailOk(email)) return { ok: false, error: 'Email inválido' };
+  if (entrega !== 'retiro' && !String(b.direccion || '').trim()) return { ok: false, error: 'Falta la dirección' };
+  if (!Array.isArray(b.items) || !b.items.length || b.items.length > 60) return { ok: false, error: 'Carrito vacío' };
+
+  /* Los precios SIEMPRE salen de la tienda publicada en el Worker, nunca del navegador */
+  const G = {}; filas.results.forEach(f => { try { G[f.k] = JSON.parse(f.v); } catch (e) {} });
+  const cfg = G.tienda;
+  if (!cfg || !Array.isArray(cfg.productos)) return { ok: false, error: 'La tienda todavía no está publicada. Probá en un rato.' };
+  const P = {}; cfg.productos.forEach(p => { P[p.id] = p; });
+  const items = b.items.map(i => ({ id: String(i.id || '').slice(0, 60), color: String(i.color || '').slice(0, 40), quantity: Math.floor(Number(i.quantity)) }));
+  if (items.some(i => !P[i.id] || !(i.quantity >= 1))) return { ok: false, error: 'Un producto ya no está disponible. Recargá la página.' };
+  const tot = agrupar(items);
+  for (const [id, q] of Object.entries(tot)) if (q > MAX_UNIDADES) return { ok: false, error: `Máximo ${MAX_UNIDADES} unidades de ${P[id].nombre} por pedido. Para más, escribinos por WhatsApp.` };
+  for (const i of items) {
+    const p = P[i.id];
+    if ((p.colores || []).length && !p.colores.includes(i.color)) return { ok: false, error: 'Elegí un color válido para ' + p.nombre };
+    if (!(p.colores || []).length) i.color = '';
+    let u = Number(p.precio) || 0;
+    (p.tiers || []).slice().sort((x, y) => x.min - y.min).forEach(t => { if (tot[i.id] >= t.min) u = Number(t.precio); });
+    i.unit_price = u; i.title = p.nombre + (i.color ? ' (' + i.color + ')' : '');
+    if (p.disp === 'pedido') i.apedido = String(p.plazo || '').trim().slice(0, 80) || 'plazo a confirmar';   // el plazo que vio el cliente queda en el pedido
+  }
+  if (entrega === 'envio' && cfg.envios && cfg.envios.envio && cfg.envios.envio.antes) {   // zona sin precio: primero se acuerda el envío
+    const z = (cfg.envios.zonas || []).find(x => x.nombre === b.zona);
+    if (!z || z.precio === null || z.precio === '' || z.precio === undefined) pago = 'whatsapp';
+  }
+  const pg = pago === 'whatsapp' ? { ajuste: 0 } : (cfg.pagos || []).find(x => x.id === pago && x.on);
+  if (!pg) return { ok: false, error: 'Esa forma de pago no está disponible' };
+  if (pago === 'mp' && !(cfg.mp && cfg.mp.auto && env.MP_ACCESS_TOKEN)) return { ok: false, error: 'Mercado Pago no está disponible ahora' };
+  const minimo = Number((cfg.carrito || {}).minimo) || 0;
+  const sub = items.reduce((a, i) => a + i.quantity * i.unit_price, 0);
+  if (minimo > 0 && sub < minimo) return { ok: false, error: 'El pedido mínimo es ' + plata(minimo) };
+  const subtotal = Math.round(sub + sub * (Number(pg.ajuste) || 0) / 100);
+
+  /* Entrega: el envío NUNCA se suma al cobro. En AMBA se guarda el precio aproximado de la zona (solo informativo);
+     por correo/interior no hay pago online: el pedido se cierra por WhatsApp */
+  const E = cfg.envios || {};
+  let envio = 0, zona = '';
+  const cotizar = entrega === 'retiro' ? 0 : 1;
+  if (entrega === 'retiro' && !(E.retiro && E.retiro.on)) return { ok: false, error: 'El retiro no está disponible' };
+  if (entrega === 'correo' && !(E.correo && E.correo.on)) return { ok: false, error: 'No estamos haciendo envíos por correo' };
+  if (entrega === 'envio') {
+    if (!(E.envio && E.envio.on)) return { ok: false, error: 'No estamos haciendo envíos por moto' };
+    const Z = E.zonas || [];
+    if (Z.length) {
+      const z = Z.find(x => x.nombre === b.zona);
+      if (z) { const lg = String(b.lugar || '').trim(), ok = lg && String(z.lug || '').split('\n').some(l => l.split(':')[0].trim() === lg); zona = z.nombre + (ok ? ' · ' + lg : ''); envio = (z.precio === null || z.precio === '' || z.precio === undefined) ? 0 : Number(z.precio) || 0; }
+      else if (E.otrasZonas && b.zona === 'Otra zona') zona = 'Otra zona';
+      else return { ok: false, error: 'No hacemos envíos por moto a esa zona. Podés elegir envío por correo o retiro en el local.' };
+    }
+  }
+  if (entrega === 'correo') zona = 'Correo';
+  const total = subtotal;
+  /* Si el precio cambió desde que el cliente armó el carrito, no se crea el pedido: se le muestra el nuevo total */
+  if (b.total_visto !== undefined && Math.abs(total - Number(b.total_visto)) > 1) return { ok: false, error: 'precio_cambio', total };
+
+  const [pend, cupoMail] = await Promise.all([
+    env.DB.prepare("SELECT COUNT(*) AS c FROM pedidos WHERE lower(email) = ? AND estado = 'pendiente'").bind(email.toLowerCase()).first(), bloqueado(env, 'pedm:' + email.toLowerCase(), 4, H)]);
+  if (pend.c >= MAX_PENDIENTES_EMAIL) return { ok: false, error: 'Ya tenés pedidos pendientes de pago. Pagá o esperá a que venzan antes de hacer otro.' };
+  if (cupoMail) return { ok: false, error: 'Demasiados pedidos con ese email. Esperá un rato.' };
+
+  const res = await reservar(env, items);
+  if (!res.ok) return res;
+  const KC = (G.costos && G.costos.costos) || {}; items.forEach(i => { if (KC[i.id] !== undefined) i.costo = KC[i.id]; });
+
+  const horas = Math.min(72, Math.max(1, Number((cfg.legal || {}).reservaHoras) || 24));
+  const ahora = Date.now(), vence = ahora + (pago === 'mp' ? 2 * H : horas * H);
+  const cor = (v, l) => String(v || '').trim().slice(0, l);
+  const p = { creado: ahora, estado: 'pendiente', pago, nombre, email, tel: cor(b.tel, 40), entrega, direccion: entrega !== 'retiro' ? cor(b.direccion, 300) : '', notas: cor(b.notas, 500), items, subtotal, total,
+    envio_costo: envio, envio_cotizar: cotizar, zona, vence, reservado: 1, ip, dni: cor(b.dni, 20), empresa: cor(b.empresa, 120), fact: cor(b.fact, 400),
+    modo: entrega === 'correo' && ['domicilio', 'sucursal'].includes(b.modo) ? b.modo : '', novedades: b.novedades === true ? 1 : 0, clave, devuelto: 0 };
+  const cols = Object.keys(p);
+  try {
+    const r = await env.DB.prepare(`INSERT INTO pedidos (${cols.join(', ')}, numero) VALUES (${cols.map(() => '?').join(', ')}, '') RETURNING n`).bind(...cols.map(c => c === 'items' ? JSON.stringify(items) : p[c])).first();
+    p.n = r.n; p.numero = 'CP-' + pad(r.n);
+    await env.DB.batch([env.DB.prepare('UPDATE pedidos SET numero = ? WHERE n = ?').bind(p.numero, p.n),
+      ...sqlMovs(env, items, -1, pago === 'mp' ? 'Reserva (Mercado Pago)' : pago === 'whatsapp' ? 'Reserva (cierra por WhatsApp)' : 'Reserva (transferencia)', p.numero)]);
+  } catch (e) {   // si el pedido no se pudo guardar, el stock vuelve: nunca queda descontado de más
+    await liberar(env, items, 'Pedido no guardado', p.numero || null);
+    if (p.n) await env.DB.prepare('DELETE FROM pedidos WHERE n = ?').bind(p.n).run();
+    throw e;
+  }
+  /* Mails y aviso al celular: salen aparte, el cliente no los espera */
+  ctx.waitUntil((async () => {
+    await Promise.all([limite(env, 'ped:' + ip, 1e6, H), limite(env, 'pedm:' + email.toLowerCase(), 1e6, H),
+      avisarCelu(env, 'pedido', `Pedido nuevo ${p.numero} — ${plata(p.total)}`, `${p.nombre.split(' ')[0]} · ${p.entrega === 'envio' ? 'Moto' + (p.zona ? ' (' + p.zona + ')' : '') + (p.pago === 'whatsapp' ? ' · acordar envío' : '') : p.entrega === 'correo' ? 'Correo (cierra por WhatsApp)' : 'Retiro'} · ${pagoTxt(p)} · ${items.reduce((a, i) => a + i.quantity, 0)} u.`),
+      avisar(env, p, 'nuevo', null, cfg).then(m => avisarDueno(env, `Pedido nuevo ${p.numero} — ${plata(p.total)}`,
+        `${recibo(p, cfg)}${p.notas ? caja(etiqueta('Aclaraciones del cliente') + esc(p.notas)) : ''}${m.ok ? '' : '<p style="color:#ff6b6b">⚠️ El mail al cliente no salió: ' + esc(m.error) + '</p>'}`, cfg))]);
+  })().catch(e => console.log('AVISOS error', e.message)));
+  return { ok: true, numero: p.numero, total: p.total, vence, cotizar: !!cotizar };
+}
+
+async function accionAdmin(req, env) {
+  const b = await req.json().catch(() => ({}));
+  const p = parse(await env.DB.prepare('SELECT * FROM pedidos WHERE n = ?').bind(Number(b.n)).first());
+  if (!p) return { ok: false, error: 'No encontré ese pedido' };
+  /* Solo cambia si el pedido sigue en el estado que se leyó: un doble clic o un pago que entra justo no lo pisan */
+  const up = async (sql, ...v) => { const r = await env.DB.prepare(`UPDATE pedidos SET ${sql} WHERE n = ? AND estado = ?`).bind(...v, p.n, p.estado).run(); return r.meta.changes === 1; };
+  const CAMBIO = { ok: false, error: 'El pedido cambió recién (otro clic, otro panel o un pago). Actualizá la lista y miralo de nuevo.' };
+  const recargar = async () => parse(await env.DB.prepare('SELECT * FROM pedidos WHERE n = ?').bind(p.n).first());
+  let m = null;
+
+  if (b.accion === 'estado') {
+    const to = b.estado, de = p.estado;
+    const ok = { confirmado: ['pendiente', 'revisar', 'vencido'], armado: ['confirmado'], listo: ['armado'], entregado: ['listo'] }[to];
+    if (!ok || !ok.includes(de)) return { ok: false, error: `No se puede pasar de ${de} a ${to}` };
+    if (to === 'confirmado') {
+      if (!(await up('estado = ?, reservado = 1, vence = NULL, nota = NULL', 'confirmado'))) return CAMBIO;
+      if (!p.reservado) {
+        if ((await reservar(env, p.items)).ok) await movs(env, p.items, -1, 'Pedido reactivado', p.numero);
+        else { await forzar(env, p.items, 'Reactivado sin stock suficiente', p.numero); await env.DB.prepare('UPDATE pedidos SET nota = ? WHERE n = ?').bind('Ojo: al reactivar no alcanzaba el stock de un producto.', p.n).run(); }
+      }
+    } else if (to === 'listo') {
+      if (!(await up('estado = ?, retira_hasta = ?', 'listo', p.entrega === 'retiro' ? habiles(Date.now(), 72) : null))) return CAMBIO;
+    } else if (to === 'entregado') {
+      if (!(await up('estado = ?, entregado_en = ?', 'entregado', Date.now()))) return CAMBIO;
+    } else if (!(await up('estado = ?', to))) return CAMBIO;
+    m = await avisar(env, await recargar(), to);
+  } else if (b.accion === 'cancelar') {
+    if (p.estado === 'entregado' || p.estado === 'cancelado') return { ok: false, error: 'Ese pedido ya está ' + p.estado };
+    const motivo = String(b.motivo || '').trim().slice(0, 300);
+    /* Devolución automática por Mercado Pago: solo si el admin la pide y el pago está acreditado */
+    let dev = 0;
+    if (b.devolver) {
+      if (p.pago !== 'mp' || !p.mp_id) return { ok: false, error: 'Este pedido no se cobró con Mercado Pago: la devolución se hace por el mismo medio (transferencia).' };
+      if (['pendiente', 'vencido'].includes(p.estado)) return { ok: false, error: 'Este pedido no tiene un pago acreditado para devolver.' };
+      const rr = await fetch(`https://api.mercadopago.com/v1/payments/${encodeURIComponent(p.mp_id)}/refunds`, { method: 'POST', headers: { Authorization: 'Bearer ' + env.MP_ACCESS_TOKEN, 'Content-Type': 'application/json', 'X-Idempotency-Key': 'dev-' + p.numero }, body: '{}' });
+      const jj = await rr.json().catch(() => ({}));
+      if (!rr.ok) { console.log('MP DEVOLUCION ERROR', rr.status, JSON.stringify(jj)); return { ok: false, error: 'Mercado Pago no hizo la devolución: ' + mpMotivo(rr.status, jj) + '. El pedido NO se canceló.' }; }
+      dev = Number(jj.amount) || p.total;
+    }
+    /* Recién ahora, con la plata ya devuelta, se cancela y vuelve el stock */
+    const fin = { devuelto: dev, nota: (motivo ? 'Cancelado: ' + motivo : 'Cancelado') + (dev ? ` · Devuelto ${plata(dev)} por Mercado Pago` : '') };
+    let hecho = await cerrarYLiberar(env, p, 'cancelado', 'Pedido cancelado', fin);
+    if (!hecho && dev) { const q = await recargar(); if (q.estado === 'revisar') hecho = await cerrarYLiberar(env, q, 'cancelado', 'Pedido cancelado', fin); }   // el aviso de MP por la devolución llegó primero
+    if (!hecho) return CAMBIO;
+    m = await avisar(env, await recargar(), 'cancelado', motivo);
+  } else if (b.accion === 'envio') {
+    const c = Number(b.costo);
+    if (p.entrega === 'retiro' || !(c >= 0)) return { ok: false, error: 'Costo de envío inválido' };
+    if (!(await up('envio_costo = ?, envio_cotizar = 0', c))) return CAMBIO;   // el envío se informa, no cambia lo cobrado
+    m = await avisar(env, await recargar(), 'envio');
+  } else if (b.accion === 'seguimiento') {
+    const g = String(b.seguimiento || '').trim().slice(0, 300);
+    if (p.entrega !== 'correo' || !g) return { ok: false, error: 'Falta el número de seguimiento' };
+    if (!['confirmado', 'armado', 'listo', 'entregado'].includes(p.estado)) return { ok: false, error: 'Primero confirmá el pago del pedido' };
+    const sale = ['confirmado', 'armado'].includes(p.estado);   // cargar el número lo pasa a despachado, con un solo mail
+    if (!(await up(sale ? "seguimiento = ?, estado = 'listo'" : 'seguimiento = ?', g))) return CAMBIO;
+    m = await avisar(env, await recargar(), sale ? 'listo' : 'seguimiento');
+  } else if (b.accion === 'factura') {
+    const f = String(b.factura || '').trim().slice(0, 500);
+    if (!(await up('factura = ?', f))) return CAMBIO;
+    if (!f) return { ok: true };
+    m = await avisar(env, await recargar(), 'factura');
+  } else return { ok: false, error: 'Acción desconocida' };
+
+  return { ok: true, mail: !!(m && m.ok), mailError: m && !m.ok ? m.error : undefined };
+}
+
+/* ── MERCADO PAGO ── */
+function mpMotivo(status, j) {
+  const t = [j.message, j.error, (j.cause || []).map(c => c.description || c.code).join(', ')].filter(Boolean).join(' — ');
+  return 'MP ' + status + (t ? ': ' + t : '');
+}
+async function crearPreferencia(req, env) {
+  if (!env.MP_ACCESS_TOKEN) return { ok: false, error: 'Falta MP_ACCESS_TOKEN' };
+  const b = await req.json().catch(() => ({}));
+  const p = await env.DB.prepare('SELECT * FROM pedidos WHERE numero = ?').bind(String(b.numero || '')).first();
+  if (!p || p.pago !== 'mp') return { ok: false, error: 'Pedido inválido' };
+  if (p.estado !== 'pendiente') return { ok: false, error: 'El pedido ya no está pendiente (' + p.estado + ')' };
+  if (Date.now() > p.creado + 2 * H) return { ok: false, error: 'La reserva de este pedido venció. Hacé el pedido de nuevo.' };
+  let volver = String(b.volver || '');
+  try { const u = new URL(volver), L = origenes(env); if (L.length && !L.includes(u.origin)) return { ok: false, error: 'Origen no permitido' }; }
+  catch (e) { return { ok: false, error: 'Dirección de vuelta inválida' }; }
+  volver += (volver.includes('?') ? '&' : '?') + 'mp=1';
+  const vence = p.creado + 2 * H;   // la reserva no se estira aunque se reintente el pago
+  const cuotas = Math.floor(Number(b.cuotas) || 0);
+  const pref = {
+    items: [{ id: p.numero, title: `Pedido ${p.numero} — Kiosco Checkpoint`, quantity: 1, unit_price: Math.round(p.total * 100) / 100, currency_id: 'ARS' }],
+    payer: { name: p.nombre, email: p.email },
+    external_reference: p.numero,
+    back_urls: { success: volver, failure: volver, pending: volver },
+    auto_return: 'approved',
+    notification_url: new URL(req.url).origin + '/webhook',
+    statement_descriptor: 'CHECKPOINT',
+    expires: true, expiration_date_to: isoAR(vence),
+    binary_mode: true,   // solo aprobado o rechazado: nada de pagos "pendientes" que se acreditan días después
+    payment_methods: { excluded_payment_types: [{ id: 'ticket' }, { id: 'atm' }] }   // sin Rapipago/Pago Fácil: se pagan cuando la reserva ya venció
+  };
+  if (cuotas > 0) pref.payment_methods.installments = cuotas;
+  const r = await fetch('https://api.mercadopago.com/checkout/preferences', {
+    method: 'POST', headers: { Authorization: 'Bearer ' + env.MP_ACCESS_TOKEN, 'Content-Type': 'application/json' }, body: JSON.stringify(pref)
+  });
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok || !j.init_point) { console.log('MP PREFERENCIA ERROR', r.status, JSON.stringify(j)); return { ok: false, error: 'Mercado Pago no respondió bien', detalle: mpMotivo(r.status, j) }; }
+  return { ok: true, init_point: j.init_point };
+}
+
+/* Los avisos (mail y celular) salen aparte para contestar rápido */
+async function procesarPago(env, id, ctx) {
+  const luego = f => ctx.waitUntil(f().catch(e => console.log('AVISOS error', e.message)));
+  if (!env.MP_ACCESS_TOKEN || !/^\d+$/.test(String(id))) return null;
+  const r = await fetch('https://api.mercadopago.com/v1/payments/' + id, { headers: { Authorization: 'Bearer ' + env.MP_ACCESS_TOKEN } });
+  if (!r.ok) { console.log('PAGO no encontrado', id, r.status); if (r.status >= 500 || [401, 403, 429].includes(r.status)) throw new Error('MP respondió ' + r.status); return null; }
+  const x = await r.json(), ref = x.external_reference, amount = Number(x.transaction_amount) || 0, status = x.status;
+  console.log('PAGO', id, 'ref', ref, 'estado', status, 'monto', amount, x.currency_id);
+  /* Devoluciones, contracargos o reclamos sobre un pago que ya confirmó un pedido */
+  if (ref && ['refunded', 'charged_back', 'cancelled', 'in_mediation'].includes(status)) {
+    const q = await env.DB.prepare('SELECT * FROM pedidos WHERE numero = ? AND mp_id = ?').bind(ref, String(id)).first();
+    if (q && !['cancelado', 'revisar'].includes(q.estado)) {
+      const nota = `Mercado Pago marcó el pago ${id} como "${status}" (devolución, contracargo o reclamo). No entregues sin revisar.`;
+      const u = await env.DB.prepare("UPDATE pedidos SET estado = 'revisar', nota = ? WHERE n = ? AND estado = ?").bind(nota, q.n, q.estado).run();
+      if (u.meta.changes) luego(async () => {
+        await avisarCelu(env, 'revisar', `⚠️ ${status} en ${ref}`, 'Devolución, contracargo o reclamo en Mercado Pago. No entregues sin revisar.', 5);
+        await avisarDueno(env, `⚠️ ${status} en el pedido ${ref}`, '<p>' + esc(nota) + '</p>');
+      });
+    }
+  }
+  if (status !== 'approved' || !ref) return { status, amount, ref };
+  const p = parse(await env.DB.prepare('SELECT * FROM pedidos WHERE numero = ?').bind(ref).first());
+  if (!p) { console.log('PAGO sin pedido', ref); return { status, amount, ref }; }
+  if (p.mp_id === String(id)) return { status, amount, ref };           // ya procesado
+  if (['pendiente', 'vencido'].includes(p.estado)) {
+    const raro = Math.abs(amount - p.total) > 1 || x.currency_id !== 'ARS';
+    let nota = raro ? `El monto pagado (${plata(amount)}) no coincide con el pedido (${plata(p.total)}). Mirá el pago ${id} en Mercado Pago.` : null;
+    /* Mercado Pago avisa varias veces y el cliente vuelve al mismo tiempo: gana uno solo, así no hay doble descuento ni mails repetidos */
+    const u = await env.DB.prepare('UPDATE pedidos SET estado = ?, mp_id = ?, reservado = 1, vence = NULL, nota = ? WHERE n = ? AND estado = ?').bind(raro ? 'revisar' : 'confirmado', String(id), nota, p.n, p.estado).run();
+    if (!u.meta.changes) return procesarPago(env, id, ctx);   // cambió recién (por ejemplo, justo venció): se vuelve a mirar
+    if (!p.reservado) {
+      if ((await reservar(env, p.items)).ok) await movs(env, p.items, -1, 'Pago tardío: stock reservado de nuevo', p.numero);
+      else { await forzar(env, p.items, 'Pago tardío sin stock suficiente', p.numero); nota = (nota ? nota + ' ' : '') + 'El pago llegó con la reserva vencida y no alcanzaba el stock: revisalo.'; await env.DB.prepare('UPDATE pedidos SET nota = ? WHERE n = ?').bind(nota, p.n).run(); }
+    }
+    luego(async () => {
+      const q = parse(await env.DB.prepare('SELECT * FROM pedidos WHERE n = ?').bind(p.n).first());
+      await Promise.all([raro ? null : avisar(env, q, 'confirmado'),
+        avisarCelu(env, raro ? 'revisar' : 'pago', `${raro ? '⚠️ REVISAR ' : '💰 Pago aprobado '}${ref} — ${plata(amount)}`, raro ? 'Mirá el pago en Mercado Pago antes de entregar.' : 'Mercado Pago aprobó el pago. Ya podés armarlo.', raro ? 5 : 4),
+        avisarDueno(env, `${raro ? '⚠️ REVISAR' : 'Pago aprobado'} ${ref} — ${plata(amount)}`, `${recibo(q)}${nota ? '<p style="color:#ff6b6b">' + esc(nota) + '</p>' : ''}`)]);
+    });
+  } else if (!String(p.nota || '').includes(`(${id})`)) {   // segundo pago del mismo pedido: se avisa una vez y no se pierde el pago original
+    await env.DB.prepare('UPDATE pedidos SET mp_id = COALESCE(mp_id, ?), nota = ? WHERE n = ?').bind(String(id), `Llegó un pago aprobado (${id}) con el pedido ${p.estado}. Revisalo.${p.nota ? ' ' + p.nota : ''}`.slice(0, 900), p.n).run();
+    luego(() => avisarDueno(env, `⚠️ Pago a un pedido ${p.estado}: ${ref}`, `<p>Llegó el pago ${id} por ${plata(amount)} y el pedido estaba ${esc(p.estado)}.</p>`));
+  }
+  return { status, amount, ref };
+}
+
+/* ── ARREPENTIMIENTO ── */
+function htmlArrep(p, codigo, ahora, cfg) {
+  return plantilla('Registramos tu arrepentimiento ✅',
+    `Hola ${esc(p.nombre)}, recibimos tu solicitud para revocar la compra del pedido <b>${esc(p.numero)}</b>.${caja(`Código de constancia: <b style="color:#39ff14;font-size:18px">${codigo}</b><br>Fecha: ${fecha(ahora)}`)}<p>Nos vamos a comunicar con vos para coordinar la devolución. Los gastos de devolución corren por nuestra cuenta.</p>`, cfg, 'Constancia ' + codigo);
+}
+async function arrepentimiento(req, env) {
+  if (!(await limite(env, 'arr:' + ipDe(req), 10, H))) return { ok: false, error: 'Demasiados intentos. Esperá un rato o escribinos por WhatsApp.' };
+  const b = await req.json().catch(() => ({}));
+  let numero = String(b.numero || '').trim().toUpperCase().replace(/\s/g, '');
+  if (/^\d+$/.test(numero)) numero = 'CP-' + pad(Number(numero));
+  if (/^CP\d+$/.test(numero)) numero = 'CP-' + pad(Number(numero.slice(2)));
+  const email = String(b.email || '').trim().toLowerCase();
+  const p = await env.DB.prepare('SELECT * FROM pedidos WHERE numero = ? AND lower(email) = ?').bind(numero, email).first();
+  if (!p) return { ok: false, error: 'El N° de orden y el email no coinciden con ninguna compra.' };
+  const ya = await env.DB.prepare("SELECT codigo FROM arrepentimientos WHERE n = ? AND estado = 'nuevo'").bind(p.n).first();
+  if (ya) return { ok: true, codigo: ya.codigo };
+  const motivo = String(b.motivo || '').trim().slice(0, 500), ahora = Date.now();
+  const r = await env.DB.prepare('INSERT INTO arrepentimientos (codigo, n, numero, nombre, email, motivo, creado, estado) VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
+    .bind('', p.n, p.numero, p.nombre, p.email, motivo, ahora, 'nuevo').run();
+  const codigo = 'AR-' + pad(r.meta.last_row_id);
+  await env.DB.prepare('UPDATE arrepentimientos SET codigo = ? WHERE id = ?').bind(codigo, r.meta.last_row_id).run();
+  await mail(env, p.email, `Constancia de arrepentimiento ${codigo}`, htmlArrep(p, codigo, ahora, await leerConfig(env)), p.numero);
+  await avisarCelu(env, 'arrepentimiento', `Arrepentimiento ${codigo}`, `Pedido ${p.numero} · ${plata(p.total)}`);
+  await avisarDueno(env, `Arrepentimiento ${codigo} — pedido ${p.numero}`,
+    `<p>${esc(p.nombre)} · ${esc(p.email)}<br>Pedido ${esc(p.numero)} · ${plata(p.total)}${motivo ? '<br>Motivo: ' + esc(motivo) : ''}</p><p>Gestionalo y marcalo como resuelto en el panel.</p>`);
+  return { ok: true, codigo };
+}
+
+/* ── FOTOS Y VIDEOS (R2) ── */
+const TIPOS = { 'image/jpeg': 'jpg', 'image/png': 'png', 'image/webp': 'webp', 'image/gif': 'gif', 'video/mp4': 'mp4', 'video/webm': 'webm', 'video/quicktime': 'mov' };
+async function subirMedia(req, env) {
+  if (!env.MEDIA) return { ok: false, error: 'sin_media' };
+  const tipo = (req.headers.get('Content-Type') || '').split(';')[0].trim();
+  if (!TIPOS[tipo]) return { ok: false, error: 'Formato no soportado: ' + tipo };
+  const largo = Number(req.headers.get('Content-Length') || 0);
+  if (largo > MAX_MEDIA) return { ok: false, error: 'El archivo supera los 60 MB' };
+  const key = 'm/' + Date.now().toString(36) + '-' + crypto.randomUUID().slice(0, 8) + '.' + TIPOS[tipo];
+  await env.MEDIA.put(key, req.body, { httpMetadata: { contentType: tipo, cacheControl: 'public, max-age=31536000, immutable' } });
+  return { ok: true, url: new URL(req.url).origin + '/' + key.replace(/^m\//, 'media/') };
+}
+async function servirMedia(req, env, key, ctx) {
+  if (!env.MEDIA || !/^m\/[\w.-]+$/.test(key)) return new Response('No encontrado', { status: 404 });
+  const cache = caches.default, ck = new Request(req.url, { method: 'GET' }), rh = req.headers.get('Range');
+  if (!rh) { const c = await cache.match(ck); if (c) return c; }
+  const o0 = rh ? null : await env.MEDIA.get(key), head = rh ? await env.MEDIA.head(key) : o0;
+  if (!head) return new Response('No encontrado', { status: 404 });
+  const base = { 'Content-Type': head.httpMetadata?.contentType || 'application/octet-stream', 'Cache-Control': 'public, max-age=31536000, immutable', 'Accept-Ranges': 'bytes', 'Access-Control-Allow-Origin': '*', ETag: head.httpEtag };
+  const m = rh && /^bytes=(\d*)-(\d*)$/.exec(rh.trim());
+  if (m) {
+    const size = head.size;
+    let ini = m[1] === '' ? Math.max(0, size - Number(m[2])) : Number(m[1]);
+    let fin = m[1] === '' || m[2] === '' ? size - 1 : Math.min(Number(m[2]), size - 1);
+    if (ini > fin || ini >= size) return new Response(null, { status: 416, headers: { 'Content-Range': `bytes */${size}` } });
+    const o = await env.MEDIA.get(key, { range: { offset: ini, length: fin - ini + 1 } });
+    return new Response(o.body, { status: 206, headers: { ...base, 'Content-Range': `bytes ${ini}-${fin}/${size}`, 'Content-Length': String(fin - ini + 1) } });
+  }
+  const o = o0 || await env.MEDIA.get(key);
+  if (!o) return new Response('No encontrado', { status: 404 });
+  const res = new Response(o.body, { headers: { ...base, 'Content-Length': String(head.size) } });
+  if (head.size < 20 * 1024 * 1024) ctx.waitUntil(cache.put(ck, res.clone()).catch(() => {}));
+  return res;
+}
+
+/* ── MUESTRAS DE MAILS ── */
+const MUESTRAS = {
+  nuevo_transferencia: ['nuevo', { pago: 'transferencia' }], nuevo_mp: ['nuevo', { pago: 'mp', entrega: 'envio', zona: 'CABA', envio_costo: 3000, envio_cotizar: 1, direccion: 'Av. Siempre Viva 742, CABA' }],
+  nuevo_correo: ['nuevo', { pago: 'whatsapp', entrega: 'correo', zona: 'Correo', envio_cotizar: 1, direccion: 'San Martín 123, Rosario, Santa Fe, CP 2000' }],
+  confirmado: ['confirmado', { estado: 'confirmado', pago: 'mp', mp_id: '123456789' }], armado: ['armado', { estado: 'armado' }],
+  listo_retiro: ['listo', { estado: 'listo' }], despachado: ['listo', { estado: 'listo', entrega: 'envio', zona: 'CABA', envio_costo: 3000, envio_cotizar: 0, direccion: 'Av. Siempre Viva 742, CABA' }],
+  envio: ['envio', { entrega: 'correo', pago: 'whatsapp', zona: 'Correo', envio_costo: 7500, envio_cotizar: 0, direccion: 'San Martín 123, Rosario, Santa Fe, CP 2000' }],
+  seguimiento: ['listo', { estado: 'listo', entrega: 'correo', modo: 'domicilio', dni: '30123456', pago: 'whatsapp', zona: 'Correo', envio_costo: 7500, envio_cotizar: 0, direccion: 'San Martín 123, Rosario, Santa Fe, CP 2000', seguimiento: '000000123456789' }],
+  entregado: ['entregado', { estado: 'entregado', factura: '0001-00001234' }], cancelado: ['cancelado', { estado: 'cancelado' }],
+  factura: ['factura', { estado: 'entregado', factura: '0001-00001234' }], arrepentimiento: ['arrepentimiento', {}], aviso_dueno: ['dueno', {}]
+};
+async function muestraMail(env, tipo, enviar) {
+  const cfg = await leerConfig(env), M = MUESTRAS[tipo];
+  if (!M) return { ok: false, error: 'Tipo desconocido' };
+  const prods = ((cfg && cfg.productos) || []).filter(x => x.precio > 0).slice(0, 2);
+  const items = prods.length ? prods.map((x, k) => ({ id: x.id, title: x.nombre + ((x.colores || [])[0] ? ' (' + x.colores[0] + ')' : ''), color: (x.colores || [])[0] || '', quantity: k ? 1 : 2, unit_price: Number(x.precio) }))
+    : [{ id: 'x', title: 'Producto de ejemplo', color: '', quantity: 2, unit_price: 4500 }];
+  const sub = items.reduce((a, i) => a + i.quantity * i.unit_price, 0), ahora = Date.now();
+  const p = Object.assign({ numero: 'CP-0999', creado: ahora, estado: 'pendiente', pago: 'transferencia', nombre: 'Cliente de Prueba', email: env.MAIL_OWNER || 'prueba@ejemplo.com', tel: '11 5555-5555',
+    entrega: 'retiro', direccion: '', zona: '', notas: '', items, subtotal: sub, total: sub, envio_costo: 0, envio_cotizar: 0, vence: ahora + 24 * H, retira_hasta: habiles(ahora, 72), factura: '', mp_id: '' }, M[1]);
+  let asunto, html;
+  if (M[0] === 'arrepentimiento') { asunto = 'Constancia de arrepentimiento AR-0999'; html = htmlArrep(p, 'AR-0999', ahora, cfg); }
+  else if (M[0] === 'dueno') { asunto = `Pedido nuevo ${p.numero} — ${plata(p.total)}`; html = plantilla(asunto, recibo(p, cfg) + caja(etiqueta('Aclaraciones del cliente') + 'Ejemplo: tocar timbre 2B'), cfg); }
+  else { const m = mailCliente(env, p, M[0], M[0] === 'cancelado' ? 'Ejemplo: no llegamos a esa zona' : '', cfg); asunto = m.asunto; html = m.html; }
+  if (!enviar) return { ok: true, asunto, html };
+  if (!env.MAIL_OWNER) return { ok: false, error: 'Falta MAIL_OWNER en las variables del Worker', asunto, html };
+  const r = await mail(env, env.MAIL_OWNER, '[PRUEBA] ' + asunto, html, 'PRUEBA');
+  return r.ok ? { ok: true, enviado: env.MAIL_OWNER, asunto, html } : { ok: false, error: r.error, asunto, html };
+}
+
+/* ── DASHBOARD ── */
+const diaAR = ms => new Date(ms + AR).toISOString().slice(0, 10);
+const mesAR = ms => new Date(ms + AR).toISOString().slice(0, 7);
+const PAGADOS = ['confirmado', 'armado', 'listo', 'entregado'];
+/* Costos estimados del dueño: viven aparte de la tienda publicada (que es pública) y solo salen con la contraseña del panel */
+async function leerCostos(env) { const c = await leerPrivado(env, 'costos') || {}; return { costos: c.costos || {}, mp: Number(c.mp) || 0 }; }
+async function guardarCosto(env, b) {
+  const num = v => v === null || v === '' || v === undefined ? null : Number(v);
+  const L = [env.DB.prepare(`INSERT INTO config (k, v, t) VALUES ('costos', '{"costos":{},"mp":0}', ?) ON CONFLICT(k) DO NOTHING`).bind(Date.now())];
+  if (b.mp !== undefined) { const m = num(b.mp) || 0; if (!(m >= 0 && m < 100)) return { ok: false, error: 'Comisión inválida' }; L.push(env.DB.prepare("UPDATE config SET v = json_set(v, '$.mp', ?) WHERE k = 'costos'").bind(m)); }
+  if (b.id) {
+    const id = String(b.id), v = num(b.costo), ruta = `$.costos."${id}"`;
+    if (!/^[\w.-]{1,60}$/.test(id)) return { ok: false, error: 'Producto inválido' };
+    if (v === null) L.push(env.DB.prepare("UPDATE config SET v = json_remove(v, ?) WHERE k = 'costos'").bind(ruta));
+    else if (v >= 0 && v < 1e9) L.push(env.DB.prepare("UPDATE config SET v = json_set(v, ?, ?) WHERE k = 'costos'").bind(ruta, v));
+    else return { ok: false, error: 'Costo inválido' };
+  }
+  await env.DB.batch(L);
+  return { ok: true, ...(await leerCostos(env)) };
+}
+/* Lo que queda de cada venta: lo cobrado − costo de la mercadería − comisión de Mercado Pago */
+function gananciaDe(pedidos, K) {
+  let g = 0, ventas = 0, sin = 0;
+  for (const p of pedidos) {
+    const its = JSON.parse(p.items || '[]'), cs = its.map(i => i.costo !== undefined ? i.costo : K.costos[i.id]);
+    if (cs.some(c => c === undefined || c === null)) { sin++; continue; }
+    ventas += p.total; g += p.total - its.reduce((a, i, k) => a + i.quantity * cs[k], 0) - (p.pago === 'mp' ? p.total * K.mp / 100 : 0);
+  }
+  return { ganancia: Math.round(g), ventas, pedidos: pedidos.length - sin, sinCosto: sin };
+}
+async function dashboard(env) {
+  await barrer(env);
+  const ahora = Date.now(), hoy0 = Date.parse(diaAR(ahora) + 'T00:00:00-03:00'), mes0 = Date.parse(mesAR(ahora) + '-01T00:00:00-03:00');
+  const desde = Math.min(mes0, hoy0 - 13 * DIA);
+  const [ped, est, g, KM] = await Promise.all([env.DB.prepare(`SELECT creado, total, items, pago, estado, entrega FROM pedidos WHERE creado >= ? AND estado IN ('confirmado','armado','listo','entregado')`).bind(desde).all(),
+    env.DB.prepare(`SELECT estado, COUNT(*) AS c FROM pedidos WHERE estado IN ('pendiente','revisar','confirmado','armado','listo') GROUP BY estado`).all(),
+    env.DB.prepare('SELECT COALESCE(SUM(monto),0) AS s FROM gastos WHERE fecha >= ? AND fecha <= ?').bind(mesAR(ahora) + '-01', mesAR(ahora) + '-31').first(), leerCostos(env)]);
+  const results = ped.results, estados = est.results;
+  const suma = (a, f) => a.filter(f).reduce((x, p) => x + p.total, 0), cuenta = (a, f) => a.filter(f).length;
+  const hoy = p => p.creado >= hoy0, sem = p => p.creado >= hoy0 - 6 * DIA, mes = p => p.creado >= mes0;
+  const dias = []; for (let i = 13; i >= 0; i--) { const d0 = hoy0 - i * DIA; dias.push({ dia: diaAR(d0), total: suma(results, p => p.creado >= d0 && p.creado < d0 + DIA) }); }
+  const top = {}; results.filter(mes).forEach(p => JSON.parse(p.items || '[]').forEach(i => { const k = i.id; top[k] = top[k] || { nombre: (i.title || '').replace(/ \([^)]*\)$/, ''), unidades: 0, total: 0 }; top[k].unidades += i.quantity; top[k].total += i.quantity * i.unit_price; }));
+  const gan = gananciaDe(results.filter(mes), KM);
+  const ventasMes = suma(results, mes), nMes = cuenta(results, mes);
+  return { ok: true,
+    hoy: { ventas: suma(results, hoy), pedidos: cuenta(results, hoy) },
+    semana: { ventas: suma(results, sem), pedidos: cuenta(results, sem) },
+    mes: { ventas: ventasMes, pedidos: nMes, ticket: nMes ? Math.round(ventasMes / nMes) : 0, gastos: g.s, resultado: ventasMes - g.s, gan,
+      mp: suma(results, p => mes(p) && p.pago === 'mp'), transferencia: suma(results, p => mes(p) && p.pago === 'transferencia'), whatsapp: suma(results, p => mes(p) && p.pago === 'whatsapp') },
+    dias, top: Object.values(top).sort((a, b) => b.unidades - a.unidades).slice(0, 8),
+    estados: Object.fromEntries(estados.map(e => [e.estado, e.c])) };
+}
+
+/* ── RUTAS ── */
+async function rutas(req, env, ctx) {
+  const url = new URL(req.url), r = url.pathname.replace(/\/+$/, '') || '/', M = req.method;
+  if (M === 'OPTIONS') return new Response(null, { status: 204, headers: cors(req, env) });
+  if (M === 'GET' && r.startsWith('/media/')) return servirMedia(req, env, 'm/' + r.slice(7), ctx);
+  if (r === '/salud') return J(req, env, { ok: true, token: !!env.MP_ACCESS_TOKEN, db: !!env.DB, admin: !!env.ADMIN_PASSWORD, mail: !!(env.RESEND_API_KEY && env.MAIL_FROM), media: !!env.MEDIA, captcha: !!env.TURNSTILE_SECRET });
+
+  /* Webhook de Mercado Pago */
+  if (r === '/webhook') {
+    let id = url.searchParams.get('data.id') || url.searchParams.get('id'), tipo = url.searchParams.get('type') || url.searchParams.get('topic');
+    if (M === 'POST') { const b = await req.json().catch(() => ({})); id = id || (b.data && b.data.id); tipo = tipo || b.type || b.topic; }
+    /* Si no se pudo consultar el pago, se contesta 500 a propósito: así Mercado Pago vuelve a avisar y no se pierde ninguno */
+    if (env.DB && id && (!tipo || tipo === 'payment')) { try { await prep(env); await procesarPago(env, id, ctx); } catch (e) { console.log('PAGO error', e.message); return new Response('reintentar', { status: 500 }); } }
+    return new Response('ok');
+  }
+
+  if (!env.DB) return J(req, env, { ok: false, error: 'Falta conectar la base (DB)' }, 500);
+  if (M === 'GET' && r === '/config') {   // lo primero que pide la tienda: una sola consulta, sin esperar la revisión de tablas
+    let c; try { c = await leerConfig(env); ctx.waitUntil(prep(env).catch(e => console.log('PREP error', e.message))); } catch (e) { await prep(env); c = await leerConfig(env); }
+    if (c) delete c.pinHash;
+    return new Response(JSON.stringify({ ok: true, config: c }), { headers: { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', ...cors(req, env) } });
+  }
+  await prep(env);
+  if (M === 'GET' && r === '/stock') {
+    const sql = 'SELECT id, qty FROM stock WHERE qty IS NOT NULL', x = await env.DB.batch([env.DB.prepare(VENCIDAS).bind(Date.now()), env.DB.prepare(sql)]);
+    let { results } = x[1];
+    if (x[0].results.length) { await vencer(env, x[0].results); results = (await env.DB.prepare(sql).all()).results; }
+    const s = {}; results.forEach(x => { s[x.id] = Math.max(0, x.qty); });
+    return J(req, env, { ok: true, stock: s });
+  }
+  if (M === 'POST' && r === '/pedido') return J(req, env, await crearPedido(req, env, ctx));
+  if (M === 'POST' && r === '/crear') {
+    if (!(await limite(env, 'mp:' + ipDe(req), 15, H))) return J(req, env, { ok: false, error: 'Demasiados intentos. Esperá un rato.' });
+    return J(req, env, await crearPreferencia(req, env));
+  }
+  if (M === 'GET' && r === '/estado') {
+    const x = await procesarPago(env, url.searchParams.get('id'), ctx).catch(e => (console.log('ESTADO error', e.message), null));
+    return J(req, env, x ? { ok: true, ...x } : { ok: false });
+  }
+  if (M === 'POST' && r === '/arrepentimiento') return J(req, env, await arrepentimiento(req, env));
+
+  /* ── ADMIN ── */
+  if (r.startsWith('/admin/')) {
+    const a = await esAdmin(req, env);
+    if (a === 'bloqueado') return J(req, env, { ok: false, error: 'Demasiadas contraseñas incorrectas. Esperá 15 minutos.' }, 429);
+    if (!a) return J(req, env, { ok: false, error: 'Contraseña incorrecta' }, 401);
+    if (r === '/admin/login') {   // trae todo lo que el panel necesita para abrir, en un solo viaje
+      const b = await req.json().catch(() => ({}));
+      if (!b.sid) return J(req, env, { ok: true, media: !!env.MEDIA });
+      const [config, lock, costos, B] = await Promise.all([leerConfig(env), candado(env, req, { sid: b.sid, disp: b.disp, accion: 'tomar' }), leerCostos(env), leerPrivado(env, 'borrador')]);
+      return J(req, env, { ok: true, media: !!env.MEDIA, todo: { config, lock, costos, borrador: B && B.cfg ? B : null } });
+    }
+    if (r === '/admin/version') return J(req, env, { ok: true, ...verDe(await env.DB.prepare(VERSION).first()) });
+    if (r === '/admin/pedidos') {
+      await barrer(env);
+      const cerrados = url.searchParams.get('vista') === 'cerrados';
+      const { results } = cerrados
+        ? await env.DB.prepare(`SELECT * FROM pedidos WHERE estado IN ('entregado','cancelado','vencido') ORDER BY n DESC LIMIT 1000`).all()
+        : await env.DB.prepare(`SELECT * FROM pedidos WHERE estado NOT IN ('entregado','cancelado','vencido') ORDER BY CASE estado WHEN 'revisar' THEN 0 WHEN 'pendiente' THEN 1 WHEN 'confirmado' THEN 2 WHEN 'armado' THEN 3 WHEN 'listo' THEN 4 ELSE 9 END, n DESC LIMIT 500`).all();
+      return J(req, env, { ok: true, pedidos: results.map(parse) });
+    }
+    if (r === '/admin/pedido' && M === 'POST') return J(req, env, await accionAdmin(req, env));
+    if (r === '/admin/dashboard') return J(req, env, await dashboard(env));
+    if (r === '/admin/mail-muestra' && M === 'POST') { const b = await req.json().catch(() => ({})); return J(req, env, await muestraMail(env, String(b.tipo || ''), !!b.enviar)); }
+    if (r === '/admin/movs') {
+      const { results } = await env.DB.prepare('SELECT * FROM movs ORDER BY id DESC LIMIT 500').all();
+      return J(req, env, { ok: true, items: results });
+    }
+    if (r === '/admin/mails') {
+      const { results } = await env.DB.prepare('SELECT * FROM mails ORDER BY id DESC LIMIT 300').all();
+      return J(req, env, { ok: true, items: results });
+    }
+    if (r === '/admin/gastos' && M === 'GET') {
+      const mes = /^\d{4}-\d{2}$/.test(url.searchParams.get('mes') || '') ? url.searchParams.get('mes') : mesAR(Date.now());
+      const { results } = await env.DB.prepare('SELECT * FROM gastos WHERE fecha LIKE ? ORDER BY fecha DESC, id DESC').bind(mes + '%').all();
+      return J(req, env, { ok: true, mes, items: results, total: results.reduce((a, g) => a + g.monto, 0) });
+    }
+    if (r === '/admin/gastos' && M === 'POST') {
+      const b = await req.json().catch(() => ({}));
+      const monto = Number(b.monto), fecha = /^\d{4}-\d{2}-\d{2}$/.test(b.fecha || '') ? b.fecha : diaAR(Date.now());
+      if (!(monto > 0)) return J(req, env, { ok: false, error: 'Poné un monto mayor a 0' });
+      await env.DB.prepare('INSERT INTO gastos (fecha, categoria, detalle, monto, creado) VALUES (?, ?, ?, ?, ?)').bind(fecha, String(b.categoria || 'Otros').slice(0, 40), String(b.detalle || '').slice(0, 200), monto, Date.now()).run();
+      return J(req, env, { ok: true });
+    }
+    if (r === '/admin/gasto-borrar' && M === 'POST') {
+      const b = await req.json().catch(() => ({}));
+      await env.DB.prepare('DELETE FROM gastos WHERE id = ?').bind(Number(b.id)).run();
+      return J(req, env, { ok: true });
+    }
+    if (r === '/admin/push' && M === 'GET') return J(req, env, { ok: true, push: (await leerPrivado(env, 'push')) || null });
+    if (r === '/admin/push' && M === 'POST') {
+      const b = await req.json().catch(() => ({})), ant = (await leerPrivado(env, 'push')) || {};
+      const topic = b.nuevo || !ant.topic ? 'checkpoint-' + crypto.randomUUID().replace(/-/g, '').slice(0, 20) : ant.topic;
+      const ev = b.eventos || ant.eventos || { pedido: true, pago: true, revisar: true, arrepentimiento: true };
+      const v = { topic, on: b.on !== undefined ? !!b.on : ant.on !== false, eventos: ev };
+      await guardarPrivado(env, 'push', v);
+      return J(req, env, { ok: true, push: v });
+    }
+    if (r === '/admin/push-prueba' && M === 'POST') {
+      const x = await avisarCelu(env, 'prueba', '✅ Kiosco Checkpoint', 'Las notificaciones funcionan. Acá te van a llegar los pedidos y pagos.', 3);
+      return J(req, env, x.ok ? { ok: true } : { ok: false, error: x.error === 'apagado' ? 'Las notificaciones están apagadas' : 'ntfy no respondió' });
+    }
+    if (r === '/admin/mp-prueba' && M === 'POST') {
+      if (!env.MP_ACCESS_TOKEN) return J(req, env, { ok: false, error: 'Falta MP_ACCESS_TOKEN' });
+      const rr = await fetch('https://api.mercadopago.com/checkout/preferences', { method: 'POST', headers: { Authorization: 'Bearer ' + env.MP_ACCESS_TOKEN, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ items: [{ id: 'prueba', title: 'Prueba de conexión — no pagar', quantity: 1, unit_price: 100, currency_id: 'ARS' }], back_urls: { success: 'https://kioscocheckpoint.com.ar/' }, binary_mode: true, expires: true, expiration_date_to: isoAR(Date.now() + 10 * 60e3) }) });
+      const jj = await rr.json().catch(() => ({}));
+      const prod = String(env.MP_ACCESS_TOKEN).startsWith('APP_USR-');
+      if (rr.ok && jj.init_point) return J(req, env, { ok: true, produccion: prod, cuenta: jj.collector_id || null });
+      console.log('MP PRUEBA ERROR', rr.status, JSON.stringify(jj));
+      /* Diagnóstico: ¿el token sirve para leer la cuenta? Así se distingue token malo de cuenta restringida */
+      const tk = String(env.MP_ACCESS_TOKEN).trim(), diag = { tipo: tk.startsWith('APP_USR-') ? 'producción' : tk.startsWith('TEST-') ? 'prueba' : 'desconocido', espacios: tk !== String(env.MP_ACCESS_TOKEN) };
+      try {
+        const ur = await fetch('https://api.mercadopago.com/users/me', { headers: { Authorization: 'Bearer ' + tk } }), u = await ur.json().catch(() => ({}));
+        diag.usuario_status = ur.status;
+        if (ur.ok) Object.assign(diag, { id: u.id, nick: u.nickname, pais: u.site_id, estado: u.status && (u.status.site_status || u.status.user_type), puede_vender: u.status && u.status.sell && u.status.sell.allow, motivos: u.status && u.status.sell && (u.status.sell.codes || []).join(', '), prueba: (u.tags || []).includes('test_user') });
+        else diag.usuario_error = mpMotivo(ur.status, u);
+      } catch (e) { diag.usuario_error = String(e); }
+      return J(req, env, { ok: false, produccion: prod, error: mpMotivo(rr.status, jj), diag });
+    }
+    if (r === '/admin/arrepentimientos') {
+      const { results } = await env.DB.prepare('SELECT a.*, p.creado AS pedido_creado, p.entregado_en, p.total FROM arrepentimientos a LEFT JOIN pedidos p ON p.n = a.n ORDER BY a.id DESC LIMIT 200').all();
+      return J(req, env, { ok: true, items: results });
+    }
+    if (r === '/admin/arrepentimiento' && M === 'POST') {
+      const b = await req.json().catch(() => ({}));
+      await env.DB.prepare("UPDATE arrepentimientos SET estado = 'resuelto', nota = ? WHERE id = ?").bind(String(b.nota || ''), Number(b.id)).run();
+      return J(req, env, { ok: true });
+    }
+    if (r === '/admin/stock' && M === 'GET') {
+      const { results } = await env.DB.prepare('SELECT id, qty FROM stock WHERE qty IS NOT NULL').all();
+      const s = {}; results.forEach(x => { s[x.id] = x.qty; });
+      return J(req, env, { ok: true, stock: s });
+    }
+    if (r === '/admin/stock' && M === 'POST') {
+      if (!(await tengoCandado(env, req))) return J(req, env, OCUPADO);
+      const b = await req.json().catch(() => ({})), conflictos = [], its = (b.items || []).filter(i => i && i.id);
+      const S = {}; (await env.DB.prepare('SELECT id, qty FROM stock').all()).results.forEach(x => { S[x.id] = x.qty; });
+      const L = [], quien = [];
+      for (const it of its) {
+        const id = String(it.id), antes = id in S && S[id] !== null ? S[id] : null;
+        /* Si el panel dice qué valor vio y el stock cambió mientras tanto (otra pestaña o una venta), no se pisa */
+        if ('visto' in it && (it.visto === null ? null : Number(it.visto)) !== antes) { conflictos.push({ id, ahora: antes }); continue; }
+        const q = it.qty === null || it.qty === '' || it.qty === undefined ? null : Math.max(0, Math.floor(Number(it.qty)));
+        if (q !== null && !Number.isFinite(q)) return J(req, env, { ok: false, error: 'Stock inválido' });
+        if (q === antes) continue;
+        quien.push({ id, q, antes });
+        /* Escribe solo si sigue valiendo lo que se leyó: una venta en ese instante no se pierde */
+        L.push(antes === null ? env.DB.prepare('INSERT INTO stock (id, qty) VALUES (?1, ?2) ON CONFLICT(id) DO UPDATE SET qty = excluded.qty WHERE stock.qty IS NULL').bind(id, q)
+          : q === null ? env.DB.prepare('DELETE FROM stock WHERE id = ? AND qty = ?').bind(id, antes) : env.DB.prepare('UPDATE stock SET qty = ? WHERE id = ? AND qty = ?').bind(q, id, antes));
+      }
+      if (L.length) {
+        const r = await env.DB.batch(L), H2 = [];
+        for (const [k, x] of quien.entries()) {
+          if (!r[k].meta.changes) { const f = await env.DB.prepare('SELECT qty FROM stock WHERE id = ?').bind(x.id).first(); conflictos.push({ id: x.id, ahora: f ? f.qty : null }); continue; }
+          H2.push(env.DB.prepare('INSERT INTO movs (t, prod, delta, queda, motivo, ref) VALUES (?, ?, ?, ?, ?, NULL)').bind(Date.now(), x.id, x.q === null ? 0 : x.antes === null ? x.q : x.q - x.antes, x.q, x.q === null ? 'Pasó a sin límite' : x.antes === null ? 'Carga inicial' : 'Carga manual'));
+        }
+        if (H2.length) await env.DB.batch(H2);
+      }
+      return J(req, env, { ok: true, conflictos });
+    }
+    if (r === '/admin/costos' && M === 'GET') return J(req, env, { ok: true, ...(await leerCostos(env)) });
+    if (r === '/admin/costos' && M === 'POST') { if (!(await tengoCandado(env, req))) return J(req, env, OCUPADO); return J(req, env, await guardarCosto(env, await req.json().catch(() => ({})))); }
+    if (r === '/admin/lock' && M === 'POST') return J(req, env, await candado(env, req, await req.json().catch(() => ({}))));
+    if (r === '/admin/borrador' && M === 'GET') { const B = await leerPrivado(env, 'borrador'); return J(req, env, { ok: true, borrador: B && B.cfg ? B : null }); }
+    if (r === '/admin/borrador' && M === 'POST') {
+      if (!(await tengoCandado(env, req))) return J(req, env, OCUPADO);
+      const txt = await req.text();
+      if (txt.length > 1900000) return J(req, env, { ok: false, error: 'El borrador pesa demasiado' });
+      let b; try { b = JSON.parse(txt); } catch (e) { return J(req, env, { ok: false, error: 'JSON inválido' }); }
+      if (b.borrar) { await env.DB.prepare("DELETE FROM config WHERE k = 'borrador'").run(); return J(req, env, { ok: true }); }
+      if (!b.cfg || !Array.isArray(b.cfg.productos)) return J(req, env, { ok: false, error: 'Borrador inválido' });
+      const t = Date.now(); await guardarPrivado(env, 'borrador', { cfg: b.cfg, base: b.base || 0, t, disp: String(b.disp || '').slice(0, 80) });
+      return J(req, env, { ok: true, t });
+    }
+    if (r === '/admin/config' && M === 'POST') {
+      if (!(await tengoCandado(env, req))) return J(req, env, OCUPADO);
+      const txt = await req.text();
+      if (txt.length > 1900000) return J(req, env, { ok: false, error: 'La configuración pesa demasiado. Subí las fotos con el Worker conectado a R2 (no como archivo dentro de la página).' });
+      let b; try { b = JSON.parse(txt); } catch (e) { return J(req, env, { ok: false, error: 'JSON inválido' }); }
+      if (!b.config || !Array.isArray(b.config.productos)) return J(req, env, { ok: false, error: 'Configuración inválida' });
+      /* Nunca se pisa lo publicado: el panel manda la versión sobre la que editó (base).
+         Si mientras tanto otro panel publicó, se rechaza y el panel avisa. */
+      const fila = await env.DB.prepare(VERSION).first(), act = verDe(fila), actual = act.v;
+      const base = b.base === undefined || b.base === null ? null : Number(b.base) || 0;
+      if (fila && base !== null && base !== actual) return J(req, env, { ok: false, error: 'conflicto', v: actual, t: fila.t });
+      const nv = Math.max(Date.now(), actual + 1), num = act.nv + 1; b.config.v = nv; b.config.nv = num;   // v = fecha · nv = número de versión
+      const res = await env.DB.batch([
+        fila ? env.DB.prepare("UPDATE config SET v = ?, t = ? WHERE k = 'tienda' AND COALESCE(json_extract(v, '$.v'), 0) = ?").bind(JSON.stringify(b.config), Date.now(), actual)
+          : env.DB.prepare("INSERT INTO config (k, v, t) VALUES ('tienda', ?, ?) ON CONFLICT(k) DO NOTHING").bind(JSON.stringify(b.config), Date.now()),
+        env.DB.prepare("DELETE FROM config WHERE k = 'borrador' AND EXISTS (SELECT 1 FROM config WHERE k = 'tienda' AND json_extract(v, '$.v') = ?)").bind(nv)]);   // lo publicado ya no es borrador
+      if (res[0].meta.changes !== 1) { const f2 = await env.DB.prepare(VERSION).first(); return J(req, env, { ok: false, error: 'conflicto', v: verDe(f2).v, t: f2 && f2.t }); }
+      return J(req, env, { ok: true, v: nv, nv: num });
+    }
+    if (r === '/admin/media' && M === 'POST') return J(req, env, await subirMedia(req, env));
+    if (r === '/admin/media-borrar' && M === 'POST') {
+      const b = await req.json().catch(() => ({})), mm = /\/media\/([\w.-]+)$/.exec(String(b.url || ''));
+      if (env.MEDIA && mm) await env.MEDIA.delete('m/' + mm[1]);
+      return J(req, env, { ok: true });
+    }
+    if (r === '/admin/export') {
+      const ped = (await env.DB.prepare('SELECT * FROM pedidos ORDER BY n').all()).results.map(parse);
+      const arr = (await env.DB.prepare('SELECT * FROM arrepentimientos ORDER BY id').all()).results;
+      const stk = (await env.DB.prepare('SELECT id, qty FROM stock').all()).results;
+      const gas = (await env.DB.prepare('SELECT * FROM gastos ORDER BY fecha').all()).results;
+      const mv = (await env.DB.prepare('SELECT * FROM movs ORDER BY id').all()).results;
+      return J(req, env, { ok: true, generado: new Date().toISOString(), pedidos: ped, arrepentimientos: arr, stock: stk, gastos: gas, movimientos: mv, costos: await leerCostos(env), config: await leerConfig(env) });
+    }
+    if (r === '/admin/mail-prueba') {
+      if (!env.MAIL_OWNER) return J(req, env, { ok: false, error: 'Falta MAIL_OWNER en las variables del Worker' });
+      const m = await mail(env, env.MAIL_OWNER, 'Mail de prueba — Kiosco Checkpoint', plantilla('¡Funciona! ✅', '<p>Si estás leyendo esto, Resend está bien configurado y los mails a tus clientes van a salir.</p>', await leerConfig(env)));
+      return J(req, env, m.ok ? { ok: true, to: env.MAIL_OWNER } : m);
+    }
+  }
+  return J(req, env, { ok: false, error: 'Ruta desconocida' }, 404);
+}
+
+export default {
+  async fetch(req, env, ctx) {
+    try { return await rutas(req, env, ctx); }
+    catch (e) { console.log('ERROR', e.stack || e.message); return J(req, env, { ok: false, error: 'Error interno. Probá de nuevo en un rato.' }, 500); }
+  },
+  async scheduled(ev, env, ctx) { if (env.DB) { await prep(env); ctx.waitUntil(barrer(env).then(() => limpiar(env))); } }
+};
