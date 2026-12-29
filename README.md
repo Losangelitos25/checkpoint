@@ -255,10 +255,16 @@ El tema funciona como una contraseña: no lo compartas. Si se filtra, tocá **Ca
 
 ## Bloques: agregar lo que quieras, donde quieras
 
-En **Portada & Promos → Agregar** se crean, sin límite: carteles con foto y botón, videos, textos, burbujas, filas de productos, categorías y preguntas desplegables.
+En **Portada & Promos → Secciones** están los carteles, videos, textos, burbujas, filas de productos, categorías y preguntas. No hay límite de cantidad.
+
+- **Tocar una sección no agrega nada:** muestra la lista de los que ya tenés, con su foto, su nombre y en qué parte de la página están. Cada tipo tiene un color.
+- **En la vista de la página** se marcan con ese color y el mismo número de la lista, y el resto se atenúa.
+- **Desde la lista:** tocá uno para editarlo, 👁 para ocultarlo o mostrarlo y 🗑 para borrarlo.
+- **Agregar:** elegís «Dónde va el nuevo» y tocás **+ Agregar**.
+- **Partes fijas** (portada, promos, retiro…): las que están ocultas se muestran con **+ Mostrar en la página**, no al tocarlas.
 
 - **Varios juntos:** al subir fotos o videos se pueden elegir varios; se crea un bloque por archivo. Cada video hasta 60 MB, mejor MP4.
-- **Dónde van:** se arrastran a cualquier parte, también entre los productos. Si hay algo elegido, el bloque nuevo aparece justo después.
+- **Dónde van:** se arrastran a cualquier parte, también entre los productos.
 - **Tamaño:** desde la esquina **⤡**. En la página: entero, mitad o un tercio. Entre productos: 1, 2, 3 o 4 lugares.
 - **Botones:** pueden llevar a un producto, una categoría, el catálogo, WhatsApp, la info de envíos o un link.
 - **Categorías:** se crean, renombran y ordenan ahí mismo, y se tildan los productos de cada una.
