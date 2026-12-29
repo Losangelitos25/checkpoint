@@ -1898,7 +1898,7 @@ function pintar(){
     +'<div id="h-ped"><input id="hbus" placeholder="Buscar por N°, nombre, email o teléfono" oninput="filtrarHist()"><div id="hped">Cargando…</div></div><div id="h-mov" style="display:none"><div id="hmov">Cargando…</div></div>':sinWorker();
   /* Precios & Stock */
   var p0='<p class="ay">El primero es el producto grande de la página. El stock es lo que hay <b>disponible ahora</b> (ya descontado lo reservado); vacío = sin límite. «Guardar y publicar» ya incluye el stock. Tocá <b>Editar</b> para cambiar fotos, video, colores y precios por cantidad.</p>'
-   +(ADM?'<div class="atb"><button class="bt" onclick="guardarStock()">Guardar solo el stock</button><span class="ok" id="skm"></span></div>':'')
+   +(ADM?'<div class="atb"><button class="bt" onclick="guardarStock()">Guardar solo el stock</button><span class="ok" id="skm"></span></div><div id="skav"></div>':'')
    +(ADM&&!MEDIA?'<div class="msg">📷 Para subir fotos y videos reales, conectá R2 al Worker (binding <b>MEDIA</b>).</div>':'');
   D.productos.forEach(function(p,i){var b='productos.'+i+'.',M=items(p),m0=M[0],nf=(p.fotos||[]).length,nv=vids(p).length,esP=!p.promo&&D.productos.filter(function(x){return!x.promo})[0]===p;
     var th=m0?(m0.t==='i'?'<img alt="" src="'+esc(m0.s)+'">':'▶'):esc(p.emoji||'🛍️');
@@ -2061,11 +2061,19 @@ async function cargarArr(soloBadge){
 }
 /* Stock dentro de Precios & Stock */
 var SKBASE={};
-async function cargarStock(silencioso){
+/* Lo que escribís en Stock se anota en este navegador hasta que se guarda: si se recarga o se cierra, no se pierde */
+var SKG={};try{SKG=JSON.parse(localStorage.getItem('cp_stk')||'{}')||{}}catch(e){}
+function skAnotar(){SKG={};stockPend().forEach(function(x){SKG[x.id]={qty:x.qty,visto:x.visto}});try{localStorage.setItem('cp_stk',JSON.stringify(SKG))}catch(e){}}
+function skAviso(){var e=$('skav');if(!e||!D)return;var L=D.productos.filter(function(p){var i=$('sk-'+p.id);return i&&i.value===''&&p.disp!=='proximo'});e.innerHTML=L.length?'<div class="msg">⚠️ <b>'+L.length+(L.length===1?' producto se vende':' productos se venden')+' sin límite</b> porque el recuadro Stock está vacío (∞). Escribí la cantidad, o 0 si no tenés.</div>':''}
+document.addEventListener('input',function(e){if(e.target.id&&e.target.id.slice(0,3)==='sk-'){skAnotar();skAviso()}});
+async function cargarStock(silencioso){var rec=0;
   var j=await api('/admin/stock');if(!j||!j.ok){if(!silencioso&&$('skm'))$('skm').textContent='No se pudo cargar el stock.';return}
-  D.productos.forEach(function(p){var v=j.stock[p.id]===undefined?null:j.stock[p.id],i=$('sk-'+p.id);if(!i)return;var toc=p.id in SKBASE&&(i.value===''?null:Number(i.value))!==SKBASE[p.id];if(toc)return;if(document.activeElement!==i||!(p.id in SKBASE)){SKBASE[p.id]=v;i.value=v===null?'':v}});estBorr();
+  D.productos.forEach(function(p){var v=j.stock[p.id]===undefined?null:j.stock[p.id],i=$('sk-'+p.id);if(!i)return;var toc=p.id in SKBASE&&(i.value===''?null:Number(i.value))!==SKBASE[p.id];if(toc)return;if(document.activeElement!==i||!(p.id in SKBASE)){var nue=!(p.id in SKBASE),g=SKG[p.id];SKBASE[p.id]=v;i.value=v===null?'':v;
+    if(nue&&g&&g.visto===v){i.value=g.qty===null?'':g.qty;rec++}}});
+  if(rec&&$('skm'))$('skm').textContent='💾 Recuperamos '+rec+(rec===1?' cantidad que escribiste':' cantidades que escribiste')+' y no habías guardado. Tocá «Guardar y publicar».';skAviso();estBorr();
 }
 function stockPend(){var items=[];if(!ADM||!D)return items;D.productos.forEach(function(p){var v=$('sk-'+p.id);if(!v)return;var q=v.value===''?null:Number(v.value),b=p.id in SKBASE?SKBASE[p.id]:null;if(q!==b)items.push({id:p.id,qty:q,visto:b})});return items}
+var SKERR='';
 async function guardarStock(junto){
   if(ADM&&RO){alert('Este panel está en solo lectura porque otro panel está editando.');return false}
   var items=stockPend(),cf=false;
@@ -2073,8 +2081,9 @@ async function guardarStock(junto){
   var j=await api('/admin/stock','POST',{items:items});
   if(j&&j.ok&&j.conflictos&&j.conflictos.length){cf=true;var n=j.conflictos.map(function(c){var p=D.productos.filter(function(x){return x.id===c.id})[0];return(p?p.nombre:c.id)+' (ahora: '+(c.ahora===null?'sin límite':c.ahora)+')'});
     alert('Estos productos cambiaron mientras editabas (una venta u otro panel), así que no los toqué:\n\n'+n.join('\n')+'\n\nYa te muestro el valor actual: revisalo y volvé a guardar.');
-    j.conflictos.forEach(function(c){delete SKBASE[c.id]})}
-  if($('skm'))$('skm').textContent=(j&&j.ok)?'✓ Stock guardado':'No se pudo guardar';if(!junto)fabMsg((j&&j.ok)?'✓ Stock guardado':'✗ Error');if(j&&j.ok){items.forEach(function(x){if(!(j.conflictos||[]).some(function(c){return c.id===x.id}))SKBASE[x.id]=x.qty});await cargarStock(true)}loadStock();estBorr();return!!(j&&j.ok)&&!cf
+    j.conflictos.forEach(function(c){delete SKBASE[c.id];delete SKG[c.id]})}
+  var mot=(j&&(j.detalle||j.error))||'sin conexión';SKERR=j&&j.ok?'':mot;
+  if($('skm'))$('skm').textContent=(j&&j.ok)?'✓ Stock guardado':'✗ No se pudo guardar el stock: '+mot;if(!junto)fabMsg((j&&j.ok)?'✓ Stock guardado':'✗ Error');if(j&&j.ok){items.forEach(function(x){if(!(j.conflictos||[]).some(function(c){return c.id===x.id}))SKBASE[x.id]=x.qty});skAnotar();await cargarStock(true)}loadStock();estBorr();return!!(j&&j.ok)&&!cf
 }
 /* Dashboard */
 async function cargarDash(){
@@ -2258,7 +2267,7 @@ async function publicar(){
     try{localStorage.removeItem('cp_cfg');localStorage.setItem('cp_pub',JSON.stringify(foto))}catch(e){}try{CANAL&&CANAL.postMessage({t:'publicado',v:j.v})}catch(e){}
     var st=sk.length?await guardarStock(true):true;   // el mismo botón guarda también el stock que hayas tocado
     if(JSON.stringify(D)===JSON.stringify(foto))pintarY();else{verPinta();estBorr()}   // si seguiste escribiendo, no te mueve nada
-    $('okm').textContent='✓ Publicado: tus clientes ya lo ven.'+(st?'':' Ojo: el stock no se guardó, revisalo.');fabMsg(st?'✓ Publicado':'✗ Revisá el stock');return}
+    $('okm').textContent='✓ Publicado: tus clientes ya lo ven.'+(st?'':' Ojo: el stock no se guardó'+(SKERR?' ('+SKERR+')':'')+'. Lo que escribiste sigue anotado: tocá «Guardar solo el stock».');fabMsg(st?'✓ Publicado':'✗ Revisá el stock');return}
   if(j&&j.error==='conflicto'){avisoConflicto(j.v);fabMsg('✗ No se publicó');$('okm').textContent='✗ No se publicó: otro panel publicó cambios mientras editabas. Recargá con lo último y volvé a hacer tu cambio.';return}
   $('okm').textContent='✗ No se pudo publicar: '+((j&&j.error)||'sin conexión')+'. Tus cambios siguen en esta pantalla: probá de nuevo.';fabMsg('✗ Error');alert($('okm').textContent)}
 function sinV(c){c=JSON.parse(JSON.stringify(c||{}));delete c.v;delete c.nv;delete c.pinHash;return JSON.stringify(c)}

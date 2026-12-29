@@ -305,6 +305,7 @@ Aparece en la ficha de cada producto y en el carrito, con un botón para sumarlo
 - Si dos personas quieren la última unidad, se la lleva la que confirma primero. La otra ve un aviso. El stock nunca baja de 0.
 - Si el pedido vence sin pago o se cancela, las unidades vuelven solas.
 - Casillero vacío = sin límite. Para marcarlo agotado, poné 0.
+- Lo que escribís en Stock queda anotado en ese navegador hasta que se guarda. Si recargás sin publicar, vuelve a aparecer al abrir el panel. En la tienda cambia recién con **Guardar y publicar**.
 
 ## Buscador
 
