@@ -34,9 +34,10 @@ const TABLAS = {
   limites: { k: 'TEXT PRIMARY KEY', n: 'INTEGER', t: 'INTEGER' },
   movs: { id: 'INTEGER PRIMARY KEY AUTOINCREMENT', t: 'INTEGER', prod: 'TEXT', delta: 'INTEGER', queda: 'INTEGER', motivo: 'TEXT', ref: 'TEXT' },
   mails: { id: 'INTEGER PRIMARY KEY AUTOINCREMENT', t: 'INTEGER', para: 'TEXT', asunto: 'TEXT', ok: 'INTEGER', error: 'TEXT', ref: 'TEXT' },
+  avisos: { id: 'INTEGER PRIMARY KEY AUTOINCREMENT', prod: 'TEXT', email: 'TEXT', creado: 'INTEGER', enviado: 'INTEGER', intentos: 'INTEGER DEFAULT 0' },
   gastos: { id: 'INTEGER PRIMARY KEY AUTOINCREMENT', fecha: 'TEXT', categoria: 'TEXT', detalle: 'TEXT', monto: 'REAL', creado: 'INTEGER' }
 };
-const INDICES = ['ix_numero ON pedidos(numero)', 'ix_estado ON pedidos(estado, vence)', 'ix_creado ON pedidos(creado)', 'ix_clave ON pedidos(clave)', 'ix_email ON pedidos(lower(email))', 'ix_cupon ON pedidos(cupon)', 'ix_movs_t ON movs(t)', 'ix_mails_t ON mails(t)', 'ix_gastos_f ON gastos(fecha)'];
+const INDICES = ['ix_numero ON pedidos(numero)', 'ix_estado ON pedidos(estado, vence)', 'ix_creado ON pedidos(creado)', 'ix_clave ON pedidos(clave)', 'ix_email ON pedidos(lower(email))', 'ix_cupon ON pedidos(cupon)', 'ix_avisos ON avisos(prod, enviado)', 'ix_movs_t ON movs(t)', 'ix_mails_t ON mails(t)', 'ix_gastos_f ON gastos(fecha)'];
 const ESQUEMA = JSON.stringify([TABLAS, INDICES]);
 let LISTA = false;
 /* Al arrancar alcanza con una consulta: solo si cambió la estructura se revisan las tablas.
@@ -157,7 +158,7 @@ async function vencer(env, filas) { for (const p of filas) await cerrarYLiberar(
 async function barrer(env) { await vencer(env, (await env.DB.prepare(VENCIDAS).bind(Date.now()).all()).results); }
 /* Limpieza: la hace el cron, así nadie la espera */
 async function limpiar(env) {
-  await env.DB.batch([env.DB.prepare('DELETE FROM limites WHERE t < ?').bind(Date.now() - DIA), env.DB.prepare('DELETE FROM mails WHERE t < ?').bind(Date.now() - 180 * DIA)]);
+  await env.DB.batch([env.DB.prepare('DELETE FROM avisos WHERE enviado < ? OR creado < ?').bind(Date.now() - 30 * DIA, Date.now() - 365 * DIA), env.DB.prepare('DELETE FROM limites WHERE t < ?').bind(Date.now() - DIA), env.DB.prepare('DELETE FROM mails WHERE t < ?').bind(Date.now() - 180 * DIA)]);
 }
 
 /* ── MAILS (Resend) ── */
@@ -386,6 +387,42 @@ async function captchaOk(env, token, ip) {
   } catch (e) { console.log('CAPTCHA sin respuesta'); return false; }
 }
 
+/* ── AVISAME CUANDO HAYA ── un solo mail por anotación, cuando el producto se puede comprar */
+const noHay = (p, q) => p.disp === 'proximo' || (q !== null && q <= 0);
+const AVISOS_DIA = 60;   // Resend gratis manda 100 por día: el resto queda para los mails de los pedidos
+async function avisame(req, env) {
+  const b = await req.json().catch(() => ({})) || {}, id = String(b.id || '').slice(0, 60), email = String(b.email || '').trim().slice(0, 160).toLowerCase();
+  if (!emailOk(email)) return { ok: false, error: 'Revisá el email.' };
+  if (!(await limite(env, 'avi:' + ipDe(req), 40, H))) return { ok: false, error: 'Demasiados intentos. Esperá un rato.' };
+  const [cfg, s, t] = await Promise.all([leerConfig(env), env.DB.prepare('SELECT qty FROM stock WHERE id = ?').bind(id).first(), env.DB.prepare('SELECT COUNT(*) AS c FROM avisos WHERE email = ? AND enviado IS NULL').bind(email).first()]);
+  const p = ((cfg && cfg.productos) || []).find(x => x.id === id);
+  if (!p) return { ok: false, error: 'Ese producto ya no está en la tienda.' };
+  if (!noHay(p, s ? s.qty : null)) return { ok: false, hay: true, error: '¡Ya hay stock! Recargá la página para comprarlo.' };
+  if (t.c >= 20) return { ok: false, error: 'Ya estás anotado en muchos productos.' };
+  await env.DB.prepare('INSERT INTO avisos (prod, email, creado) SELECT ?1, ?2, ?3 WHERE NOT EXISTS (SELECT 1 FROM avisos WHERE prod = ?1 AND email = ?2 AND enviado IS NULL)').bind(id, email, Date.now()).run();
+  return { ok: true };
+}
+const linkProd = id => 'https://kioscocheckpoint.com.ar/?p=' + encodeURIComponent(id);
+function mailHay(p, cfg) {
+  const f = (p.fotos || []).find(x => /^https:\/\//.test(x));
+  return { asunto: `¡Ya hay! ${p.nombre}`, html: plantilla('¡Ya está disponible! 🔔', `<p>Nos pediste que te avisemos cuando hubiera <b>${esc(p.nombre)}</b>. Ya lo podés comprar.</p>${f ? `<div style="text-align:center;margin:12px 0"><img src="${esc(f)}" alt="${esc(p.nombre)}" width="240" style="max-width:100%;border-radius:14px"></div>` : ''}<p style="text-align:center;font-size:24px;color:${K.verde};font-weight:bold;margin:8px 0">${plata(p.precio)}</p>${boton('Verlo en la tienda', linkProd(p.id))}<p style="color:${K.gris};font-size:12px">Las unidades no quedan reservadas: se venden por orden de compra. Este es el único aviso que te mandamos por este producto.</p>`, cfg) };
+}
+/* Corre al cargar stock, al publicar y cada 15 minutos. Avisa por orden de anotación, de a 3 personas por unidad disponible */
+async function avisarHay(env) {
+  const { results: E } = await env.DB.prepare('SELECT DISTINCT prod FROM avisos WHERE enviado IS NULL AND intentos < 3').all(); if (!E.length) return;
+  const [cfg, S, hoy] = await Promise.all([leerConfig(env), env.DB.prepare('SELECT id, qty FROM stock WHERE qty IS NOT NULL').all(), env.DB.prepare('SELECT COUNT(*) AS c FROM avisos WHERE enviado > ?').bind(Date.now() - DIA).first()]);
+  const Q = {}; S.results.forEach(x => { Q[x.id] = x.qty; }); let cupo = AVISOS_DIA - hoy.c;
+  for (const { prod } of E) {
+    const p = ((cfg && cfg.productos) || []).find(x => x.id === prod), q = prod in Q ? Q[prod] : null;
+    if (!p || noHay(p, q) || cupo <= 0) continue;
+    const { results: L } = await env.DB.prepare('SELECT id, email FROM avisos WHERE prod = ? AND enviado IS NULL AND intentos < 3 ORDER BY id LIMIT ?').bind(prod, Math.min(cupo, q === null ? 40 : q * 3)).all(), M = mailHay(p, cfg);
+    for (const a of L) {
+      const t = Date.now(), r = await env.DB.prepare('UPDATE avisos SET enviado = ?, intentos = intentos + 1 WHERE id = ? AND enviado IS NULL').bind(t, a.id).run();   // se marca antes: nunca sale dos veces
+      if (!r.meta.changes) continue; cupo--;
+      const m = await mail(env, a.email, M.asunto, M.html); if (!m.ok) await env.DB.prepare('UPDATE avisos SET enviado = NULL WHERE id = ?').bind(a.id).run();
+    }
+  }
+}
 /* ── CUPONES ── se guardan aparte de la tienda publicada (que es pública): nadie puede leer la lista de códigos */
 const COD = c => String(c || '').trim().toUpperCase().replace(/\s+/g, '').slice(0, 20);
 const hoyAR = () => new Date(Date.now() + AR).toISOString().slice(0, 10);
@@ -429,7 +466,7 @@ async function calcTop(env) {
 async function paginaProducto(env, id) {
   const cfg = await leerConfig(env), p = ((cfg && cfg.productos) || []).find(x => x.id === id), casa = 'https://kioscocheckpoint.com.ar/';
   if (!p) return Response.redirect(casa, 302);
-  const u = casa + '?p=' + encodeURIComponent(p.id), f = (p.fotos || []).find(x => /^https:\/\//.test(x)) || casa + 'og.jpg', t = `${p.nombre} — ${plata(p.precio)}`, d = String(p.desc || 'Retiro gratis en Caballito y envíos a todo el país.').replace(/\s+/g, ' ').slice(0, 160);
+  const u = casa + '?p=' + encodeURIComponent(p.id), f = (p.fotos || []).find(x => /^https:\/\//.test(x)) || casa + 'og.jpg', t = `${p.nombre} — ${plata(p.precio)}`, d = String(p.desc || 'Productos innovadores y artículos de moda. Retiro gratis en Caballito, CABA.').replace(/\s+/g, ' ').slice(0, 160);
   return new Response(`<!DOCTYPE html><html lang="es"><head><meta charset="utf-8"><title>${esc(t)}</title><meta name="description" content="${esc(d)}"><meta property="og:type" content="product"><meta property="og:site_name" content="Kiosco Checkpoint"><meta property="og:title" content="${esc(t)}"><meta property="og:description" content="${esc(d)}"><meta property="og:image" content="${esc(f)}"><meta property="og:url" content="${esc(u)}"><meta name="twitter:card" content="summary_large_image"><link rel="canonical" href="${esc(u)}"><meta http-equiv="refresh" content="0;url=${esc(u)}"></head><body style="background:#000;color:#fff;font-family:sans-serif"><a style="color:#39ff14" href="${esc(u)}">${esc(t)}</a></body></html>`,
     { headers: { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'public, max-age=300', 'Content-Security-Policy': "default-src 'none'; style-src 'unsafe-inline'", 'X-Content-Type-Options': 'nosniff' } });
 }
@@ -465,6 +502,7 @@ async function crearPedido(req, env, ctx) {
   for (const [id, q] of Object.entries(tot)) if (q > MAX_UNIDADES) return { ok: false, error: `Máximo ${MAX_UNIDADES} unidades de ${P[id].nombre} por pedido. Para más, escribinos por WhatsApp.` };
   for (const i of items) {
     const p = P[i.id];
+    if (p.disp === 'proximo') return { ok: false, error: p.nombre + ' todavía no está a la venta. Sacalo del carrito para seguir.' };
     if ((p.colores || []).length && !p.colores.includes(i.color)) return { ok: false, error: 'Elegí un color válido para ' + p.nombre };
     if (!(p.colores || []).length) i.color = '';
     let u = Number(p.precio) || 0;
@@ -782,7 +820,7 @@ const MUESTRAS = {
   envio: ['envio', { entrega: 'correo', pago: 'whatsapp', zona: 'Correo', envio_costo: 7500, envio_cotizar: 0, direccion: 'San Martín 123, Rosario, Santa Fe, CP 2000' }],
   seguimiento: ['listo', { estado: 'listo', entrega: 'correo', modo: 'domicilio', dni: '30123456', pago: 'whatsapp', zona: 'Correo', envio_costo: 7500, envio_cotizar: 0, direccion: 'San Martín 123, Rosario, Santa Fe, CP 2000', seguimiento: '000000123456789' }],
   entregado: ['entregado', { estado: 'entregado', factura: '0001-00001234' }], cancelado: ['cancelado', { estado: 'cancelado' }],
-  factura: ['factura', { estado: 'entregado', factura: '0001-00001234' }], arrepentimiento: ['arrepentimiento', {}], aviso_dueno: ['dueno', {}]
+  factura: ['factura', { estado: 'entregado', factura: '0001-00001234' }], arrepentimiento: ['arrepentimiento', {}], aviso_dueno: ['dueno', {}], hay_stock: ['hay', {}]
 };
 async function muestraMail(env, tipo, enviar) {
   const cfg = await leerConfig(env), M = MUESTRAS[tipo];
@@ -795,6 +833,7 @@ async function muestraMail(env, tipo, enviar) {
     entrega: 'retiro', direccion: '', zona: '', notas: '', items, subtotal: sub, total: sub, envio_costo: 0, envio_cotizar: 0, vence: ahora + 24 * H, retira_hasta: habiles(ahora, 72), factura: '', mp_id: '' }, M[1]);
   let asunto, html;
   if (M[0] === 'arrepentimiento') { asunto = 'Constancia de arrepentimiento AR-0999'; html = htmlArrep(p, 'AR-0999', ahora, cfg); }
+  else if (M[0] === 'hay') { const m = mailHay(prods[0] || { id: 'x', nombre: 'Producto de ejemplo', precio: 4500 }, cfg); asunto = m.asunto; html = m.html; }
   else if (M[0] === 'dueno') { asunto = `Pedido nuevo ${p.numero} — ${plata(p.total)}`; html = plantilla(asunto, recibo(p, cfg) + caja(etiqueta('Aclaraciones del cliente') + 'Ejemplo: tocar timbre 2B'), cfg); }
   else { const m = mailCliente(env, p, M[0], M[0] === 'cancelado' ? 'Ejemplo: no llegamos a esa zona' : '', cfg); asunto = m.asunto; html = m.html; }
   if (!enviar) return { ok: true, asunto, html };
@@ -888,6 +927,7 @@ async function rutas(req, env, ctx) {
       cupones: x[3].results[0] ? Object.values(JSON.parse(x[3].results[0].v)).some(cuponVivo) : false });   // solo si hay alguno activo, nunca cuáles
   }
   if (M === 'GET' && r.startsWith('/p/')) { let id = ''; try { id = decodeURIComponent(r.slice(3)); } catch (e) {} return paginaProducto(env, id); }
+  if (M === 'POST' && r === '/avisame') return J(req, env, await avisame(req, env));
   if (M === 'POST' && r === '/cupon') return J(req, env, await verCupon(req, env));
   if (M === 'POST' && r === '/pedido') return J(req, env, await crearPedido(req, env, ctx));
   if (M === 'POST' && r === '/crear') {
@@ -1019,8 +1059,11 @@ async function rutas(req, env, ctx) {
         }
         if (H2.length) await env.DB.batch(H2);
       }
+      if (quien.some(x => x.q === null || x.q > 0)) ctx.waitUntil(avisarHay(env));
       return J(req, env, { ok: true, conflictos });
     }
+    if (r === '/admin/avisos' && M === 'GET') return J(req, env, { ok: true, avisos: (await env.DB.prepare('SELECT id, prod, email, creado, enviado, intentos FROM avisos ORDER BY id DESC LIMIT 1000').all()).results });
+    if (r === '/admin/avisos' && M === 'POST') { const b = await req.json().catch(() => ({})); await env.DB.prepare('DELETE FROM avisos WHERE id = ?').bind(Number(b.borrar) || 0).run(); return J(req, env, { ok: true }); }
     if (r === '/admin/cupones' && M === 'GET') return J(req, env, { ok: true, cupones: await listaCupones(env) });
     if (r === '/admin/cupones' && M === 'POST') { if (!(await tengoCandado(env, req))) return J(req, env, OCUPADO); const x = await guardarCupon(env, await req.json().catch(() => ({}))); return J(req, env, x.ok ? { ok: true, cupones: await listaCupones(env) } : x); }
     if (r === '/admin/costos' && M === 'GET') return J(req, env, { ok: true, ...(await leerCostos(env)) });
@@ -1054,6 +1097,7 @@ async function rutas(req, env, ctx) {
           : env.DB.prepare("INSERT INTO config (k, v, t) VALUES ('tienda', ?, ?) ON CONFLICT(k) DO NOTHING").bind(JSON.stringify(b.config), Date.now()),
         env.DB.prepare("DELETE FROM config WHERE k = 'borrador' AND EXISTS (SELECT 1 FROM config WHERE k = 'tienda' AND json_extract(v, '$.v') = ?)").bind(nv)]);   // lo publicado ya no es borrador
       if (res[0].meta.changes !== 1) { const f2 = await env.DB.prepare(VERSION).first(); return J(req, env, { ok: false, error: 'conflicto', v: verDe(f2).v, t: f2 && f2.t }); }
+      ctx.waitUntil(avisarHay(env));
       return J(req, env, { ok: true, v: nv, nv: num });
     }
     if (r === '/admin/media' && M === 'POST') return J(req, env, await subirMedia(req, env));
@@ -1068,7 +1112,7 @@ async function rutas(req, env, ctx) {
       const stk = (await env.DB.prepare('SELECT id, qty FROM stock').all()).results;
       const gas = (await env.DB.prepare('SELECT * FROM gastos ORDER BY fecha').all()).results;
       const mv = (await env.DB.prepare('SELECT * FROM movs ORDER BY id').all()).results;
-      return J(req, env, { ok: true, generado: new Date().toISOString(), pedidos: ped, arrepentimientos: arr, stock: stk, gastos: gas, movimientos: mv, costos: await leerCostos(env), cupones: await leerCupones(env), config: await leerConfig(env) });
+      return J(req, env, { ok: true, generado: new Date().toISOString(), pedidos: ped, arrepentimientos: arr, stock: stk, gastos: gas, avisos: (await env.DB.prepare('SELECT * FROM avisos ORDER BY id').all()).results, movimientos: mv, costos: await leerCostos(env), cupones: await leerCupones(env), config: await leerConfig(env) });
     }
   }
   return J(req, env, { ok: false, error: 'Ruta desconocida' }, 404);
@@ -1079,5 +1123,5 @@ export default {
     try { return await rutas(req, env, ctx); }
     catch (e) { console.log('ERROR', e.stack || e.message); return J(req, env, { ok: false, error: 'Error interno. Probá de nuevo en un rato.' }, 500); }
   },
-  async scheduled(ev, env, ctx) { if (env.DB) { await prep(env); ctx.waitUntil(barrer(env).then(() => Promise.all([limpiar(env), calcTop(env)]))); } }
+  async scheduled(ev, env, ctx) { if (env.DB) { await prep(env); ctx.waitUntil(barrer(env).then(() => Promise.all([limpiar(env), calcTop(env), avisarHay(env)]))); } }
 };

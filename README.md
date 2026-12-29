@@ -287,6 +287,25 @@ Pestaña **Cupones** del panel. Se guardan al instante, sin publicar.
 - Un pedido cancelado o vencido devuelve el uso. El tope es 90% de los productos.
 - Los códigos no están en la configuración pública y el descuento se calcula en el Worker. «Una vez por cliente» se controla por email: alguien con otro email puede volver a usarlo.
 
+## También te puede gustar
+
+Aparece en la ficha de cada producto y en el carrito, con un botón para sumarlo. Sale solo según el nombre, la categoría, las ventas y el precio. Nunca muestra agotados ni lo que ya está en el carrito. Para elegirlos vos: **Precios & Stock → Editar → 5**. Se apaga en **Portada & Promos → Catálogo**.
+
+## Avisame cuando haya
+
+- En los productos **agotados** el cliente deja su email y recibe **un solo mail** cuando se puede comprar.
+- **Próximo lanzamiento:** en **Editar → 3 → Disponibilidad**. Se ve con «🚀 Próximamente», no se puede comprar y junta interesados. Cuando llegue, cargá el stock y pasalo a «En mano».
+- El aviso sale al cargar stock, al publicar y cada 15 minutos. Va por orden de anotación, a 3 personas por unidad disponible en cada vuelta, con un máximo de 60 mails por día. No reserva unidades.
+- Los interesados se ven arriba de todo en **Precios & Stock**. Los emails se borran 30 días después del aviso, o al año.
+- El mail se puede ver y probar en **Emails**.
+
+## Cuándo se descuenta el stock
+
+- Tener algo en el carrito **no** lo reserva. Se descuenta cuando el cliente elige el pago y toca confirmar.
+- Si dos personas quieren la última unidad, se la lleva la que confirma primero. La otra ve un aviso. El stock nunca baja de 0.
+- Si el pedido vence sin pago o se cancela, las unidades vuelven solas.
+- Casillero vacío = sin límite. Para marcarlo agotado, poné 0.
+
 ## Buscador
 
 Ignora acentos y mayúsculas, acepta las palabras en cualquier orden y perdona errores («burvujero», «pitsola»). También busca en categoría, etiqueta, colores y descripción. Mientras escriben, muestra hasta 5 productos con foto y precio, y las categorías que coinciden. Se prende o apaga en **Portada & Promos → Catálogo**.
@@ -300,7 +319,7 @@ Cada cosa tiene un solo lugar:
 | Orden, tamaños, portada, promos, videos, carteles, franja de avisos, cartel de retiro, logo, título y columnas del catálogo, categorías | **Portada & Promos** (tocando la parte) |
 | Letra, estilo de las fotos y neón | **Diseño** |
 | Nombre, fotos, colores, costo, precio, stock y precio por cantidad | **Precios & Stock** |
-| Zonas, precios de envío y plazos | **Envíos** |
+| Qué entregas ofrecés (retiro, moto, correo), zonas, precios de envío y plazos | **Envíos** |
 | Descuento por forma de pago | **Mercado Pago** |
 | Códigos de descuento | **Cupones** |
 
@@ -335,6 +354,8 @@ Cada cosa tiene un solo lugar:
 - Cada pedido guarda el costo del día de la venta. El Dashboard muestra la ganancia estimada del mes: cobrado − costo − comisión de Mercado Pago (el % lo cargás vos). No descuenta los Gastos.
 
 ## Sin moto
+
+**Solo retiro en el local:** en **Envíos**, arriba de todo, apagá «Envío por moto» y «Envío por correo» y publicá. Desaparecen del menú, la compra, la información y los términos. Se vuelven a prender desde ahí; al prender la moto, las zonas sin precio quedan en «acordar antes de cobrar».
 
 Envíos → 2 → apagar «Activado». Quedan retiro y correo, y el correo pasa a decir «todo el país». En Envíos → retiro se puede aceptar que retire otra persona o un cadete con el N° de orden.
 
@@ -406,9 +427,8 @@ El pie muestra solo «© Kiosco Checkpoint», el WhatsApp y el horario. El carte
 ## Próximos pasos
 
 - **Publicidad en Instagram y TikTok:** Google Analytics, Meta Pixel y TikTok Pixel. Hacen falta los ID de cada cuenta, abrir esos dominios en la CSP, un aviso de consentimiento y actualizar la política de privacidad.
-- **«Avisame cuando haya» y preventa:** anotar interesados y mandarles un mail cuando entra stock.
 - **Cuando haya ventas:** opiniones verificadas de compradores reales, recordatorio de carrito abandonado (con permiso del cliente) y suscripción por mail con baja en un clic.
-- **Más adelante:** combos de productos distintos y productos relacionados.
+- **Más adelante:** combos de productos distintos.
 - **Descartado por ahora:** cambiar los colores (la identidad es el verde neón del logo) y lista de deseos.
 
 ## Si algo falla
