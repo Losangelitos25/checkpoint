@@ -165,7 +165,7 @@ Worker → **Settings** → **Variables and Secrets** → **Add**:
 2. Escribí tu `ADMIN_PASSWORD`.
 3. En **Ajustes → Seguridad**, pegá la **Site Key** de Turnstile. En **Mercado Pago**, tocá **Probar Mercado Pago y el Worker** (todos los ítems con ✓).
 4. En **Emails**, tocá **Enviarme** en cualquiera de los mails: te tiene que llegar a `MAIL_OWNER`.
-5. Completá lo que el panel marca como faltante. El **alias** va en **Ajustes → Tu comercio**: sale en el checkout, en la pantalla de pedido recibido y en los mails. Después, el email de contacto y el link de Data Fiscal. Cargá también zonas, productos, precios, fotos y videos.
+5. Completá lo que el panel marca como faltante. El **alias** va en **Ajustes → Tu comercio**: sale en un recuadro con botón para copiar al elegir Transferencia, en la pantalla de pedido recibido y en los mails. No hace falta escribirlo en el texto del medio de pago. Después, el email de contacto y el link de Data Fiscal. Cargá también zonas, productos, precios, fotos y videos.
 6. Tocá **Guardar y publicar**. **Hasta que lo hagas, la tienda no acepta pedidos**: es a propósito, para que los precios salgan siempre de Cloudflare.
 7. En **Precios & Stock**, cargá las cantidades y tocá **Guardar stock**.
 

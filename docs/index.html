@@ -424,6 +424,7 @@ body.amini main>section{max-height:120px;overflow:hidden;margin-top:12px;margin-
 .rel{grid-column:1/-1;min-width:0;margin-top:8px}.rel h3{margin:6px 0 8px;color:var(--v);font-size:1.05rem;text-align:left}.rel .bqp{cursor:default;padding:0 0 10px}.rlv{background:none;border:0;color:#fff;font:inherit;cursor:pointer;display:flex;flex-direction:column;gap:4px;align-items:center;width:100%;padding:10px 10px 0;text-align:center}.rel .rlv i{font-style:normal;color:var(--v);font-weight:900}.rla{background:var(--v);color:#000;border:0;border-radius:50px;font:inherit;font-weight:900;font-size:.85rem;padding:8px 14px;margin-top:auto;cursor:pointer}.rc{border-top:1px solid #1d3519;margin-top:16px;padding-top:8px}
 .ensw .ck{padding:9px 0;font-size:1.02rem}.end>summary{cursor:pointer;font-weight:900;font-size:1.05rem;color:#fff;padding:2px 0}.reld summary{cursor:pointer;padding:6px 0}.avr{display:flex;justify-content:space-between;gap:10px;padding:5px 0;border-bottom:1px solid #1d3519;overflow-wrap:anywhere}
 .dfis img{display:inline-block;width:62px;height:auto;border-radius:6px;vertical-align:middle}
+.alb{background:#0b2a08;border:2px solid var(--v);border-radius:14px;padding:12px;margin:10px 0;text-align:center}.alb small{display:block;color:var(--gris);font-size:.82rem}.alb b{display:block;color:var(--v);font-size:1.3rem;letter-spacing:.5px;margin:3px 0 9px;overflow-wrap:anywhere;user-select:all}.alb button{background:var(--v);color:#000;border:0;border-radius:50px;font:inherit;font-weight:900;padding:9px 18px;cursor:pointer}.alb button+small{margin-top:9px}
 /* retoques */
 .prs .card:only-child{flex-basis:100%}
 .card .chip{white-space:normal;overflow:visible;text-overflow:clip;line-height:1.3}
@@ -983,7 +984,7 @@ body.amini main>section{max-height:120px;overflow:hidden;margin-top:12px;margin-
 "nombre": "Transferencia",
 "on": true,
 "ajuste": 0,
-"info": "Alias: {alias}. Te reservamos el stock y el pago se finaliza por WhatsApp."
+"info": "Te reservamos el stock y el pago se finaliza por WhatsApp."
 },
 {
 "id": "mp",
@@ -1568,7 +1569,9 @@ function add(id,btn){
   var l=cart.filter(function(x){return x.id===id&&x.c===c})[0];if(l)l.q++;else cart.push({id:id,c:c,q:1});
   upd();var w=document.querySelector('[data-ac="'+id+'"] .stp');if(w){w.classList.add('pop');setTimeout(function(){w.classList.remove('pop')},400)}
 }
-function infoPago(pg){var a=CFG.alias||'';return String(pg&&pg.info||'').replace(/\{alias\}|TU\.ALIAS\.AQUI/g,a||'[alias sin cargar]')}
+/* El alias se muestra siempre en su recuadro, diga lo que diga el texto del medio de pago */
+function infoPago(pg){return String(pg&&pg.info||'').replace(/(alias\s*:?\s*)?(\{alias\}|TU\.ALIAS\.AQUI)\s*[.,;·-]?\s*/gi,'').trim()}
+function aliasHTML(pg,antes){var a=String(CFG.alias||'').trim();if(!a||!pg||pg.id!=='transferencia')return'';return'<div class="alb"><small>Alias para transferir</small><b>'+esc(a)+'</b><button type="button" onclick="copiar(CFG.alias.trim(),this)">📋 Copiar alias</button>'+(antes?'<small>Confirmá el pedido primero y después transferí: así te reservamos el stock.</small>':'')+'</div>'}
 function pagosOn(){return CFG.pagos.filter(function(x){return x.on&&(x.id!=='mp'||mpAuto())})}
 function abrir(){if(VISTA){alert('Vista previa: acá no se hacen pedidos. El carrito funciona igual en la tienda real.');return}step=1;var P=pagosOn();ent=CFG.envios.retiro.on?'retiro':(CFG.envios.envio.on?'envio':'correo');pay=P[0]?P[0].id:'';if(typeof zi!=='number'||!CFG.envios.zonas[zi]||(zl&&!lugs(CFG.envios.zonas[zi]).some(function(l){return l.n===zl}))){zi='';zl=''}$('ov').classList.add('on');paso1()}
 function cerrar(){MPRE=null;$('ov').classList.remove('on')}
@@ -1719,7 +1722,7 @@ function paso3(){
 function setEnt(v){ent=v;['retiro','envio','correo'].forEach(function(k){var o=$('o-'+k);if(o){o.classList.toggle('sel',k===v);o.querySelector('input').checked=(k===v)}});
   var sh=function(id,on){var e=$(id);if(e)e.style.display=on?'block':'none'};sh('dw',v==='envio');sh('dcw',v==='correo');sh('dd',v!=='retiro');sh('dcx',v==='correo');sh('ddni',v==='correo');sh('rw',v==='retiro');setModo(DAT.modo);
   if($('fmt'))$('fmt').textContent=v==='retiro'?'A mi nombre (consumidor final)':'La misma dirección de envío';zonaInfo();if(v==='envio'&&conLug()){if(zi===''&&cp4(DAT.cp))cpZona(DAT.cp);else cpMsg()}if($('lin'))res()}
-function setPay(v){pay=v;CFG.pagos.forEach(function(x){var o=$('p-'+x.id);if(o){o.classList.toggle('sel',x.id===v);o.querySelector('input').checked=(x.id===v)}});var pg=CFG.pagos.filter(function(x){return x.id===v})[0],pi=$('pinfo');if(pi){pi.textContent=pg?infoPago(pg):'';pi.style.display=pg&&pg.info?'block':'none'}var be=$('btnenv');if(be){be.textContent=txtBtn();be.disabled=!pg}if($('lin'))res()}
+function setPay(v){pay=v;CFG.pagos.forEach(function(x){var o=$('p-'+x.id);if(o){o.classList.toggle('sel',x.id===v);o.querySelector('input').checked=(x.id===v)}});var pg=CFG.pagos.filter(function(x){return x.id===v})[0],pi=$('pinfo');if(pi){var it=pg?infoPago(pg):'',al=aliasHTML(pg,true);pi.innerHTML=al+(it?'<div>'+esc(it)+'</div>':'');pi.style.display=it||al?'block':'none'}var be=$('btnenv');if(be){be.textContent=txtBtn();be.disabled=!pg}if($('lin'))res()}
 function envLinea(c){return ent==='envio'?(c.aprox!=null?'aprox. '+$$(c.aprox)+' · aparte':'a confirmar · aparte'):ent==='correo'?'a cotizar · aparte':''}
 function res(){
   var c=calc(),p2=step===2,h=c.L.map(function(l,i){var f=(l.c&&fotoDe(l.p,l.c))||(l.p.fotos||[]).concat(l.p.rutas||[])[0];
@@ -1782,7 +1785,7 @@ async function enviar(){
   $('sh').innerHTML='<h2>¡Pedido recibido! 🎉</h2>'
    +(num?'<div class="fila t"><span>N° de orden</span><span>'+esc(num)+'</span></div>':'')
    +'<div class="msg">'+(num?'Te reservamos el stock por <b>'+hs+' hs</b>. Te enviamos un mail a <b>'+esc(em)+'</b> con el resumen. ':'')+esc(CFG.carrito.gracias)+'</div>'
-   +(num?'<h3>Cómo seguir</h3><div class="msg">1. Transferí <b>'+$$(c.total)+'</b>.<br>2. Mandanos el comprobante por WhatsApp con tu N° de orden.'+(ent==='envio'?'<br>3. Ahí coordinamos el envío'+(c.aprox!=null?' (aprox. '+$$(c.aprox)+', se paga aparte)':'')+'.':'')+(pgi?'<br><br>'+esc(pgi):'')+'</div>'
+   +(num?'<h3>Cómo seguir</h3><div class="msg">1. Transferí <b>'+$$(c.total)+'</b>.'+(aliasHTML(c.pg)||'<br>')+'2. Mandanos el comprobante por WhatsApp con tu N° de orden.'+(ent==='envio'?'<br>3. Ahí coordinamos el envío'+(c.aprox!=null?' (aprox. '+$$(c.aprox)+', se paga aparte)':'')+'.':'')+(pgi?'<br><br>'+esc(pgi):'')+'</div>'
      +'<a class="add" style="display:block;text-align:center;text-decoration:none" href="'+esc(waUrl(m))+'" target="_blank" rel="noopener">Mandar comprobante por WhatsApp</a>'
      +'<button class="bt g" style="width:100%;margin-top:6px" onclick="cerrar()">Volver a la tienda</button>'
     :'<button class="add" onclick="cerrar()">Volver a la tienda</button>');
@@ -1990,7 +1993,7 @@ function pintar(){
   var mp='<div class="box"><h3>Mercado Pago</h3>'+F('Cobrar automático con Mercado Pago','mp.auto','b')+F('Dirección de tu Worker','mp.workerUrl','s','https://api.kioscocheckpoint.com.ar')+F('Máximo de cuotas (0 = las que tenga Mercado Pago)','mp.cuotas','n')
    +'<button class="bt g" onclick="probarTodo()">Probar Mercado Pago y el Worker</button>'+'<div class="ok" id="mpm"></div>'
    +'<p class="ay">Revisa el Worker, la base, los mails, las fotos y el captcha, y le pide a MP un link de pago de prueba (no se cobra nada). Si falla, te muestra el motivo exacto.</p></div><h2>Formas de pago</h2>';
-  D.pagos.forEach(function(x,i){var b='pagos.'+i+'.';mp+='<div class="box"><h3>'+esc(x.nombre)+'</h3>'+F('Activo',b+'on','b')+F('Descuento (−) o recargo (+) en %',b+'ajuste','n','-10')+(Number(x.ajuste)>0?'<div class="er">⚠ Hoy es un <b>RECARGO</b> del '+Number(x.ajuste)+'%: el cliente paga más. Para descuento poné <b>-'+Number(x.ajuste)+'</b>.</div>':Number(x.ajuste)<0?'<p class="ay">✓ Descuento del '+(-Number(x.ajuste))+'% para quien paga así.</p>':'')+F('Texto que ve el cliente'+(x.id==='transferencia'?' ({alias} se reemplaza por tu alias)':''),b+'info')+'</div>'});
+  D.pagos.forEach(function(x,i){var b='pagos.'+i+'.';mp+='<div class="box"><h3>'+esc(x.nombre)+'</h3>'+F('Activo',b+'on','b')+F('Descuento (−) o recargo (+) en %',b+'ajuste','n','-10')+(Number(x.ajuste)>0?'<div class="er">⚠ Hoy es un <b>RECARGO</b> del '+Number(x.ajuste)+'%: el cliente paga más. Para descuento poné <b>-'+Number(x.ajuste)+'</b>.</div>':Number(x.ajuste)<0?'<p class="ay">✓ Descuento del '+(-Number(x.ajuste))+'% para quien paga así.</p>':'')+F('Texto que ve el cliente'+(x.id==='transferencia'?' (el alias sale solo, no hace falta escribirlo)':''),b+'info')+'</div>'});
   S.mp=mp;
   /* Emails */
   S.emails=ADM?'<div class="box"><h3>Ver y probar cada mail</h3><p class="ay">Con un pedido de ejemplo armado con tus productos. «Ver» lo muestra acá; «Enviarme» te lo manda a tu mail (MAIL_OWNER) con [PRUEBA] en el asunto. No se crea ningún pedido.</p>'
