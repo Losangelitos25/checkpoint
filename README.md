@@ -280,6 +280,17 @@ En **Portada & Promos → Secciones** están los carteles, videos, textos, burbu
 - **Carrito:** queda guardado 30 días en el navegador del cliente.
 - **Compartir:** cada ficha tiene su link (`api…/p/ID`), que en WhatsApp muestra foto y precio y lleva a la tienda.
 
+## Para revisar en tu tienda
+
+En **Dashboard**, arriba de todo, el panel avisa lo que se contradice o falta: carteles que prometen envíos con los envíos apagados, dos WhatsApp distintos, nombres repetidos, productos sin foto, descripción, stock o categoría, y stocks muy altos. Cada aviso tiene un botón que te lleva a corregirlo; la ✕ lo descarta en ese navegador.
+
+**Comodidad para el cliente:**
+
+- El color del kiosco (Ajustes) puede ser oscuro: las letras se aclaran solas para que se lean, y el texto del botón pasa a blanco o negro según convenga.
+- La burbuja de WhatsApp se achica a un ícono al bajar (Ajustes → Burbuja de WhatsApp).
+- Las fotos que no son cuadradas se completan con la misma foto difuminada (Diseño → Fotos de los productos).
+- Si un producto tiene un solo color, ya viene elegido.
+
 ## Carrusel 3D
 
 **Portada & Promos → Carruseles 3D → + Agregar.** Se pone donde quieras (arriba, entre secciones o entre los productos), se mueve arrastrando y podés tener varios.
