@@ -280,6 +280,24 @@ En **Portada & Promos → Secciones** están los carteles, videos, textos, burbu
 - **Carrito:** queda guardado 30 días en el navegador del cliente.
 - **Compartir:** cada ficha tiene su link (`api…/p/ID`), que en WhatsApp muestra foto y precio y lleva a la tienda.
 
+## Carrusel 3D
+
+**Portada & Promos → Carruseles 3D → + Agregar.** Se pone donde quieras (arriba, entre secciones o entre los productos), se mueve arrastrando y podés tener varios.
+
+- **Diseños:** Anillo, Vitrina (la del medio gira 360°), Plataforma y Cinta infinita.
+- **Se elige:** fondo, color de la luz, aro en el piso, velocidad, sentido, grosor, alto, título, flechas, y si muestra nombre, precio y botón.
+- **El cliente** lo gira con el dedo o las flechas. Tocar el objeto de adelante abre su ficha.
+- Las 7 pistolas de agua ya vienen incluidas, en `docs/3d/`.
+
+**Agregar un producto en 3D:**
+
+1. Sacale una foto **de costado**, entero, sin que lo tape la mano.
+2. Quitale el fondo. En iPhone: mantené apretado el objeto en la foto → Compartir → Guardar imagen. En cualquier equipo: remove.bg. Si el fondo es liso (una pared, una hoja), no hace falta: se lo saca el panel.
+3. En el carrusel, buscá el producto en la lista y tocá **Subir**. El volumen se arma solo.
+4. **Guardar y publicar.**
+
+El volumen se calcula a partir de la silueta de una sola foto: el dorso es el espejo del frente. No es un escaneo y no usa archivos `.glb`. En un equipo sin 3D se ven las fotos en fila. El motor (`docs/c3d.js`) se baja solo si hay un carrusel en la página.
+
 ## Cupones de descuento
 
 Pestaña **Cupones** del panel. Se guardan al instante, sin publicar.
