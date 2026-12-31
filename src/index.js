@@ -35,9 +35,11 @@ const TABLAS = {
   movs: { id: 'INTEGER PRIMARY KEY AUTOINCREMENT', t: 'INTEGER', prod: 'TEXT', delta: 'INTEGER', queda: 'INTEGER', motivo: 'TEXT', ref: 'TEXT' },
   mails: { id: 'INTEGER PRIMARY KEY AUTOINCREMENT', t: 'INTEGER', para: 'TEXT', asunto: 'TEXT', ok: 'INTEGER', error: 'TEXT', ref: 'TEXT' },
   avisos: { id: 'INTEGER PRIMARY KEY AUTOINCREMENT', prod: 'TEXT', email: 'TEXT', creado: 'INTEGER', enviado: 'INTEGER', intentos: 'INTEGER DEFAULT 0' },
+  cambios: { id: 'INTEGER PRIMARY KEY AUTOINCREMENT', t: 'INTEGER', g: 'TEXT', ref: 'TEXT', nombre: 'TEXT', campo: 'TEXT', antes: 'TEXT', desp: 'TEXT', disp: 'TEXT', nv: 'INTEGER', ruta: 'TEXT', crudo: 'TEXT' },
+  errores: { k: 'TEXT PRIMARY KEY', t: 'INTEGER', primera: 'INTEGER', n: 'INTEGER', origen: 'TEXT', msg: 'TEXT', det: 'TEXT', ref: 'TEXT', visto: 'INTEGER DEFAULT 0' },
   gastos: { id: 'INTEGER PRIMARY KEY AUTOINCREMENT', fecha: 'TEXT', categoria: 'TEXT', detalle: 'TEXT', monto: 'REAL', creado: 'INTEGER' }
 };
-const INDICES = ['ix_numero ON pedidos(numero)', 'ix_estado ON pedidos(estado, vence)', 'ix_creado ON pedidos(creado)', 'ix_clave ON pedidos(clave)', 'ix_email ON pedidos(lower(email))', 'ix_cupon ON pedidos(cupon)', 'ix_avisos ON avisos(prod, enviado)', 'ix_movs_t ON movs(t)', 'ix_mails_t ON mails(t)', 'ix_gastos_f ON gastos(fecha)'];
+const INDICES = ['ix_numero ON pedidos(numero)', 'ix_estado ON pedidos(estado, vence)', 'ix_creado ON pedidos(creado)', 'ix_clave ON pedidos(clave)', 'ix_email ON pedidos(lower(email))', 'ix_cupon ON pedidos(cupon)', 'ix_avisos ON avisos(prod, enviado)', 'ix_movs_t ON movs(t)', 'ix_mails_t ON mails(t)', 'ix_cambios_t ON cambios(t)', 'ix_cambios_ref ON cambios(ref)', 'ix_errores_t ON errores(t)', 'ix_gastos_f ON gastos(fecha)'];
 const ESQUEMA = JSON.stringify([TABLAS, INDICES]);
 let LISTA = false;
 /* Al arrancar alcanza con una consulta: solo si cambió la estructura se revisan las tablas.
@@ -96,6 +98,114 @@ async function esAdmin(req, env) {
 }
 const parse = p => p && Object.assign(p, { items: JSON.parse(p.items || '[]') });
 
+/* ── HISTORIAL DE CAMBIOS Y PROBLEMAS ──
+   Anotar nunca frena una venta ni una publicación: si falla, se sigue igual */
+const corto = (v, l) => { const x = v === undefined || v === null ? '' : typeof v === 'string' ? v : JSON.stringify(v); return /^data:/.test(x) ? '(archivo)' : x.length > l ? x.slice(0, l) + '…' : x; };
+const CAMBIO_SQL = 'INSERT INTO cambios (t, g, ref, nombre, campo, antes, desp, disp, nv, ruta, crudo) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)';
+/* Para «Volver atrás»: dónde va el valor y cuál era. '~' = antes no había nada. Si pesa mucho, el cambio se ve pero no se puede recuperar */
+const crudoDe = x => { if (!x.ruta) return null; const j = x.crudo === undefined ? '~' : JSON.stringify(x.crudo); return j.length > 30000 ? null : j; };
+async function anotarCambios(env, L, disp, nv) {
+  try { const t = Date.now(); if (L.length) await env.DB.batch(L.map(x => env.DB.prepare(CAMBIO_SQL).bind(t, x.g, x.ref || null, corto(x.nombre, 160), x.campo, corto(x.antes, 400), corto(x.desp, 400), disp || null, nv || null, crudoDe(x) === null ? null : JSON.stringify(x.ruta), crudoDe(x)))); }
+  catch (e) { console.log('CAMBIOS error', e.message); }
+}
+/* Lo que se guarda mientras se escribe (costos): una sola línea con el primer y el último valor */
+async function anotarSeguido(env, x, disp) {
+  try {
+    const u = await env.DB.prepare('SELECT id, antes FROM cambios WHERE ref IS ? AND campo = ? AND t > ? ORDER BY id DESC LIMIT 1').bind(x.ref || null, x.campo, Date.now() - 10 * 60e3).first();
+    if (!u) return anotarCambios(env, [x], disp);
+    await env.DB.prepare(u.antes === corto(x.desp, 400) ? 'DELETE FROM cambios WHERE id = ?3' : 'UPDATE cambios SET desp = ?1, t = ?2 WHERE id = ?3').bind(corto(x.desp, 400), Date.now(), u.id).run();
+  } catch (e) { console.log('CAMBIOS error', e.message); }
+}
+async function quien(env) { const L = await leerPrivado(env, 'lock'); return L && L.sid ? L.disp || '' : ''; }
+/* Un mismo problema repetido suma en su línea, no llena la lista */
+async function anotarError(env, origen, msg, det, ref) {
+  try {
+    if (!env.DB) return; const m = corto(msg || 'Error', 200), t = Date.now();
+    await env.DB.prepare('INSERT INTO errores (k, t, primera, n, origen, msg, det, ref, visto) VALUES (?1, ?2, ?2, 1, ?3, ?4, ?5, ?6, 0) ON CONFLICT(k) DO UPDATE SET t = excluded.t, n = errores.n + 1, det = excluded.det, ref = COALESCE(excluded.ref, errores.ref), visto = 0')
+      .bind(origen + '|' + m, t, origen, m, corto(det, 500), ref || null).run();
+  } catch (e) { console.log('ERRORES error', e.message); }
+}
+const vacio = v => v === undefined || v === null || v === '' || v === false || (Array.isArray(v) && !v.length) || (typeof v === 'object' && !Array.isArray(v) && !Object.keys(v).length);
+const igualV = (a, b) => (vacio(a) && vacio(b)) || JSON.stringify(a) === JSON.stringify(b);
+const PCAMPOS = { nombre: 'Nombre', precio: 'Precio', antes: 'Precio tachado', desc: 'Descripción', tag: 'Etiqueta', ojo: 'Aviso importante', cat: 'Categoría', disp: 'Disponibilidad', plazo: 'Plazo de entrega', promo: 'En promociones', oculto: 'Oculto en la tienda', tiers: 'Precio por cantidad', colores: 'Colores', rel: 'Relacionados', tam: 'Tamaño en la página', emoji: 'Emoji', img3d: 'Foto 3D', fcol: 'Color de cada foto', encs: 'Encuadre de fotos' };
+const DISPO = { pedido: 'A pedido', proximo: 'Próximo lanzamiento' };
+const TIENDA = [['productos', ''], ['portada', 'Portada', 'portada'], ['promos', 'Promos', 'portada'], ['bloques', 'Sección', 'portada'], ['categorias', 'Categorías', 'portada'], ['diseno', 'Diseño', 'diseno'], ['envios', 'Envíos', 'envios'], ['pagos', 'Medio de pago', 'mp'], ['mp', 'Mercado Pago', 'mp'], ['carrito', 'Carrito', 'ajustes'], ['burbuja', 'Burbuja de WhatsApp', 'ajustes'], ['legal', 'Datos legales', 'ajustes']];
+const PAL = { on: 'activo', img: 'foto', src: 'video', titulo: 'título', texto: 'texto', boton: 'botón', prod: 'producto', dest: 'destino', numero: 'número', msgs: 'mensajes', orden: 'orden de la página', foto: 'fotos de productos', fuente: 'letra', neon: 'brillo neón', neonF: 'fuerza del neón', colsPc: 'columnas en PC', colsCel: 'columnas en celular', buscador: 'buscador', filtroCat: 'filtro por categoría', filtroColor: 'filtro por color', ajuste: 'descuento o recargo %', precio: 'precio', minimo: 'compra mínima', aviso: 'aviso', plazo: 'plazo', cartel: 'cartel', zonas: 'zona', retiro: 'retiro', envio: 'moto', correo: 'correo', dis: 'diseño', vel: 'velocidad', idx: 'lugar', en: 'ubicación', tam: 'tamaño', color: 'color', fon: 'fondo', luz: 'luz', avisos: 'franja de avisos', seg: 'segundos', etq: 'etiquetas', poco: 'aviso de poco stock', sinStock: 'producto sin stock cargado', catTitulo: 'título del catálogo', achica: 'se achica al bajar', difu: 'costados difuminados', gracias: 'mensaje de gracias', envioTexto: 'texto de envíos', enc: 'encuadre', titular: 'titular', cuit: 'CUIT', domicilio: 'domicilio', horario: 'horario', garantia: 'garantía', dataFiscal: 'Data Fiscal', hero: 'producto grande', alto: 'alto' };
+const RAIZ = { nombre: 'Nombre del comercio', whatsapp: 'WhatsApp', instagram: 'Instagram', tiktok: 'TikTok', facebook: 'Facebook', color: 'Color del kiosco', logo: 'Logo', alias: 'Alias' };
+/* Compara lo publicado con lo nuevo y arma una línea por cada cosa que cambió */
+function difConfig(a, b) {
+  const L = [], pon = (g, ref, nombre, campo, antes, desp, ruta, crudo) => L.push({ g, ref, nombre, campo, antes, desp, ruta, crudo });
+  const A = new Map((a.productos || []).map(p => [p.id, p])), B = new Map(b.productos.map(p => [p.id, p])), nom = id => ((B.get(id) || A.get(id) || {}).nombre || id);
+  const ver = (k, v) => k === 'disp' ? DISPO[v] || 'En mano' : k === 'promo' || k === 'oculto' ? (v ? 'Sí' : 'No') : k === 'colores' ? (v || []).join(', ') : k === 'tiers' ? (v || []).map(x => x.min + '+ a ' + plata(x.precio)).join(', ') : k === 'rel' ? (v || []).map(nom).join(', ') : v;
+  for (const p of b.productos) {
+    const o = A.get(p.id), n = String(p.nombre || 'Sin nombre').trim();
+    if (!o) { pon('producto', p.id, n, 'Producto agregado', '', 'Precio ' + plata(p.precio)); continue; }
+    for (const [k, l] of Object.entries(PCAMPOS)) {
+      if (igualV(o[k], p[k])) continue;
+      const det = k === 'fcol' || k === 'encs';
+      pon(k === 'precio' || k === 'antes' || k === 'tiers' ? 'precio' : k === 'img3d' || det ? 'foto' : 'producto', p.id, n, l, det ? '' : k === 'precio' || k === 'antes' ? (vacio(o[k]) ? '' : plata(o[k])) : ver(k, o[k]), det ? '' : k === 'precio' || k === 'antes' ? (vacio(p[k]) ? '' : plata(p[k])) : ver(k, p[k]), ['p', p.id, k], o[k]);
+    }
+    let mr = ['pm', p.id]; const mv = Object.fromEntries(['fotos', 'rutas', 'orden', 'videos', 'video', 'primero', 'fcol'].map(k => [k, o[k]])), pf = (...a) => { pon(...a, mr || undefined, mv); mr = null; };   // las fotos vuelven todas juntas
+    const med = x => [...(x.fotos || []), ...(x.rutas || [])], vid = x => (x.videos && x.videos.length ? x.videos : [x.video]).filter(Boolean);
+    for (const [f, uno, orden] of [[med, 'Foto', 'Orden de las fotos'], [vid, 'Video', 'Orden de los videos']]) {
+      const x = f(o), y = f(p), mas = y.filter(u => !x.includes(u)), menos = x.filter(u => !y.includes(u));
+      mas.forEach((u, i) => pf('foto', p.id, n, menos[i] ? uno + (uno === 'Foto' ? ' cambiada' : ' cambiado') : uno + (uno === 'Foto' ? ' agregada' : ' agregado'), menos[i] || '', u));
+      menos.slice(mas.length).forEach(u => pf('foto', p.id, n, uno + (uno === 'Foto' ? ' borrada' : ' borrado'), u, ''));
+      if (!mas.length && !menos.length && JSON.stringify(x) !== JSON.stringify(y)) pf('foto', p.id, n, orden, '', '');
+    }
+  }
+  for (const [id, p] of A) if (!B.has(id)) pon('producto', id, p.nombre, 'Producto borrado', 'Precio ' + plata(p.precio), '', ['pb', id, [...A.keys()].indexOf(id)], p);
+  const oa = [...A.keys()].filter(i => B.has(i)), ob = [...B.keys()].filter(i => A.has(i));
+  if (oa.join('|') !== ob.join('|')) pon('producto', null, 'Catálogo', 'Orden de los productos', oa[0] !== ob[0] ? 'Primero: ' + nom(oa[0]) : '', oa[0] !== ob[0] ? 'Primero: ' + nom(ob[0]) : '', ['po'], [...A.keys()]);
+  const hojas = (x, y, ruta, f) => {
+    if (JSON.stringify(x) === JSON.stringify(y) || (vacio(x) && vacio(y))) return;
+    const ob1 = v => v && typeof v === 'object' && !(Array.isArray(v) && v.every(z => typeof z !== 'object')), ar = Array.isArray(x) || Array.isArray(y);
+    if (!ob1(x) && !ob1(y) || ar && (x || []).every(z => typeof z !== 'object') && (y || []).every(z => typeof z !== 'object')) return f(ruta, x, y);
+    const id = v => v && (v.id || v.nombre), kx = ar ? (x || []).map((v, i) => id(v) || i) : Object.keys(x || {}), ky = ar ? (y || []).map((v, i) => id(v) || i) : Object.keys(y || {});
+    for (const k of new Set([...kx, ...ky])) hojas(ar ? (x || [])[kx.indexOf(k)] : (x || {})[k], ar ? (y || [])[ky.indexOf(k)] : (y || {})[k], [...ruta, k], f);
+  };
+  const lindo = v => v === true ? 'Sí' : v === false ? 'No' : Array.isArray(v) ? v.join(' · ') : v;
+  for (const [k, l] of Object.entries(RAIZ)) if (!igualV(a[k], b[k])) pon('tienda', 'tab:ajustes', 'Ajustes', l, a[k], b[k], ['c', k], a[k]);
+  for (const [k, l, tab] of TIENDA.slice(1)) {
+    if (k === 'bloques') {
+      const T = { cartel: 'Cartel', video: 'Video', texto: 'Texto', burbujas: 'Burbujas', fila: 'Fila de productos', cats: 'Categorías', faq: 'Preguntas', tresd: 'Carrusel 3D' }, X = a.bloques || [], Y = b.bloques || [];
+      const nb = x => (T[x.tipo] || 'Sección') + (x.titulo ? ' «' + corto(x.titulo, 40) + '»' : '');
+      Y.filter(y => !X.some(x => x.id === y.id)).forEach(y => pon('tienda', 'tab:portada', nb(y), 'Sección agregada', '', y.img || y.src || ''));
+      X.filter(x => !Y.some(y => x.id === y.id)).forEach(x => pon('tienda', 'tab:portada', nb(x), 'Sección borrada', x.img || x.src || '', '', ['bb', x.id, ((a.diseno || {}).orden || []).indexOf('b:' + x.id)], x));
+      Y.forEach(y => { const x = X.find(z => z.id === y.id); if (x) hojas(x, y, [], (ru, p, q) => pon('tienda', 'tab:portada', nb(y), ru.map(z => PAL[z] || z).join(' · '), lindo(p), lindo(q), ['b', y.id, ...ru], p)); });
+      continue;
+    }
+    if (k === 'categorias') { if (!igualV(a[k], b[k])) pon('tienda', 'tab:portada', l, 'Lista de categorías', lindo(a[k]), lindo(b[k]), ['c', k], a[k]); continue; }
+    hojas(a[k] || {}, b[k] || {}, [], (ru, p, q) => {
+      if (p === undefined && (vacio(q) || (k === 'burbuja' && ru[0] === 'achica') || (k === 'diseno' && ['difu', 'sinStock'].includes(ru[0])))) return;   // campos nuevos que agrega sola una actualización
+      const ord = k === 'diseno' && ru[0] === 'orden', av = k === 'diseno' && ru[0] === 'avisos';
+      pon('tienda', 'tab:' + (ord || av ? 'portada' : tab), l, ru.map(z => PAL[z] || (k === 'pagos' && ((b.pagos || []).find(w => w.id === z) || {}).nombre) || z).join(' · '), ord ? '' : lindo(p), ord ? '' : lindo(q), ['c', k, ...ru], p);
+    });
+  }
+  return L;
+}
+/* Todo junto y por fecha: lo publicado, las ventas, el stock y lo que pasa con cada pedido */
+async function historial(env, u) {
+  const q = String(u.get('q') || '').trim().toLowerCase().slice(0, 80), g = u.get('g') || '', ref = String(u.get('ref') || '').slice(0, 60), hasta = Number(u.get('antes')) || Date.now() + DIA, TOPE = 400, PAG = 120;
+  const S = [], like = '%' + q + '%', cfg = await leerConfig(env) || { productos: [] }, nom = {}; cfg.productos.forEach(p => { nom[p.id] = p.nombre; });
+  const con = (sql, conds, vals) => S.push(env.DB.prepare(sql + ' WHERE ' + ['t < ?', ...conds].join(' AND ') + ' ORDER BY t DESC LIMIT ' + TOPE).bind(hasta, ...vals));
+  const GR = { ventas: ['pedido'], precios: ['precio', 'costo'], productos: ['producto', 'precio', 'foto'], fotos: ['foto'], tienda: ['tienda'], plata: ['cupon', 'gasto', 'costo'] };
+  if (g !== 'stock') { const c = [], v = []; if (GR[g]) { c.push(`g IN (${GR[g].map(() => '?').join(',')})`); v.push(...GR[g]); } if (ref) { c.push('ref = ?'); v.push(ref); }
+    if (q) { c.push("(lower(COALESCE(nombre,'') || ' ' || COALESCE(campo,'') || ' ' || COALESCE(antes,'') || ' ' || COALESCE(desp,'') || ' ' || COALESCE(ref,'')) LIKE ?)"); v.push(like); }
+    con('SELECT * FROM cambios', c, v); } else S.push(env.DB.prepare('SELECT * FROM cambios LIMIT 0'));
+  if (!g || g === 'stock') { const c = [], v = []; if (ref) { c.push('(prod = ? OR ref = ?)'); v.push(ref, ref); } else if (!g) c.push('ref IS NULL');   // en «Todo», el stock de una venta ya se ve en la venta
+    if (q) { const ids = cfg.productos.filter(p => String(p.nombre || '').toLowerCase().includes(q)).map(p => p.id).slice(0, 60); c.push(`(lower(COALESCE(motivo,'') || ' ' || COALESCE(ref,'')) LIKE ?${ids.length ? ` OR prod IN (${ids.map(() => '?').join(',')})` : ''})`); v.push(like, ...ids); }
+    con('SELECT * FROM movs', c, v); } else S.push(env.DB.prepare('SELECT * FROM movs LIMIT 0'));
+  if (!g || g === 'ventas') { const c = [], v = []; if (ref) { c.push('(numero = ? OR instr(items, ?) > 0)'); v.push(ref, '"' + ref + '"'); } if (q) { c.push("(lower(numero || ' ' || COALESCE(nombre,'') || ' ' || COALESCE(email,'') || ' ' || COALESCE(items,'')) LIKE ?)"); v.push(like); }
+    con('SELECT creado AS t, numero, nombre, total, items, pago, estado FROM (SELECT *, creado AS t FROM pedidos)', c, v); } else S.push(env.DB.prepare('SELECT n FROM pedidos LIMIT 0'));
+  const [C, Mv, Pe] = (await env.DB.batch(S)).map(x => x.results);
+  const T = [...C.map(x => ({ id: x.id, ruta: x.ruta || undefined, crudo: x.crudo || undefined, t: x.t, g: x.g, ref: x.ref, nombre: x.nombre, campo: x.campo, antes: x.antes, desp: x.desp, disp: x.disp, nv: x.nv })),
+    ...Mv.map(x => ({ t: x.t, g: 'stock', ref: x.prod, nombre: nom[x.prod] || '', campo: x.motivo || 'Stock', delta: x.delta, queda: x.queda, ped: x.ref })),
+    ...Pe.map(x => ({ t: x.t, g: 'venta', ref: x.numero, nombre: x.nombre, campo: 'Pedido nuevo', desp: plata(x.total), items: JSON.parse(x.items || '[]').map(i => ({ id: i.id, t: i.title, q: i.quantity })) }))].sort((a, b) => b.t - a.t);
+  let n = Math.min(PAG, T.length); while (n < T.length && T[n].t === T[n - 1].t) n++;   // nunca se corta una misma publicación por la mitad
+  return { ok: true, items: T.slice(0, n), sigue: n < T.length ? T[n - 1].t : 0 };
+}
+
 /* ── CORS ── */
 function origenes(env) { return String(env.ALLOWED_ORIGIN || '').split(',').map(s => s.trim().replace(/\/$/, '')).filter(Boolean); }
 function cors(req, env) {
@@ -149,8 +259,9 @@ async function cerrarYLiberar(env, p, estado, motivo, extra) {
   }
   const x = extra || { devuelto: p.devuelto || 0, nota: p.nota };
   L.push(env.DB.prepare('UPDATE pedidos SET estado = ?, reservado = 0, devuelto = ?, nota = ? WHERE n = ? AND estado = ?').bind(estado, x.devuelto || 0, x.nota ?? null, p.n, p.estado));
-  const r = await env.DB.batch(L);
-  return r[r.length - 1].meta.changes === 1;
+  const r = await env.DB.batch(L), ok = r[r.length - 1].meta.changes === 1;
+  if (ok) await anotarCambios(env, [{ g: 'pedido', ref: p.numero, nombre: p.nombre, campo: motivo, antes: p.estado, desp: estado }], estado === 'vencido' ? 'Automático' : await quien(env));
+  return ok;
 }
 /* Reservas vencidas → el stock vuelve solo */
 const VENCIDAS = "SELECT * FROM pedidos WHERE estado = 'pendiente' AND vence IS NOT NULL AND vence < ?";
@@ -158,7 +269,8 @@ async function vencer(env, filas) { for (const p of filas) await cerrarYLiberar(
 async function barrer(env) { await vencer(env, (await env.DB.prepare(VENCIDAS).bind(Date.now()).all()).results); }
 /* Limpieza: la hace el cron, así nadie la espera */
 async function limpiar(env) {
-  await env.DB.batch([env.DB.prepare('DELETE FROM avisos WHERE enviado < ? OR creado < ?').bind(Date.now() - 30 * DIA, Date.now() - 365 * DIA), env.DB.prepare('DELETE FROM limites WHERE t < ?').bind(Date.now() - DIA), env.DB.prepare('DELETE FROM mails WHERE t < ?').bind(Date.now() - 180 * DIA)]);
+  await env.DB.batch([env.DB.prepare('DELETE FROM avisos WHERE enviado < ? OR creado < ?').bind(Date.now() - 30 * DIA, Date.now() - 365 * DIA), env.DB.prepare('DELETE FROM limites WHERE t < ?').bind(Date.now() - DIA), env.DB.prepare('DELETE FROM mails WHERE t < ?').bind(Date.now() - 180 * DIA),
+    env.DB.prepare('DELETE FROM cambios WHERE t < ?').bind(Date.now() - 730 * DIA), env.DB.prepare('DELETE FROM errores WHERE t < ?').bind(Date.now() - 90 * DIA)]);
 }
 
 /* ── MAILS (Resend) ── */
@@ -168,6 +280,7 @@ async function registrarMail(env, para, asunto, ok, error, ref) {
 async function mail(env, to, asunto, html, ref) {
   const m = await enviarMail(env, to, asunto, html);
   await registrarMail(env, to, asunto, m.ok, m.error, ref);
+  if (!m.ok) await anotarError(env, 'Mail', 'No salió un mail: ' + m.error, asunto + ' → ' + to, ref);
   return m;
 }
 async function enviarMail(env, to, asunto, html) {
@@ -366,7 +479,7 @@ async function avisarCelu(env, tipo, titulo, mensaje, prioridad) {
     if (!c || !c.topic || c.on === false || (c.eventos && c.eventos[tipo] === false)) return { ok: false, error: 'apagado' };
     const r = await fetch('https://ntfy.sh/', { method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ topic: c.topic, title: titulo, message: mensaje, priority: prioridad || 4, tags: ['shopping_cart'], click: 'https://kioscocheckpoint.com.ar/' }) });
-    if (!r.ok) console.log('PUSH error', r.status);
+    if (!r.ok) { console.log('PUSH error', r.status); await anotarError(env, 'Aviso al celular', 'No salió la notificación: ntfy respondió ' + r.status, titulo); }
     return { ok: r.ok };
   } catch (e) { console.log('PUSH error', e.message); return { ok: false, error: e.message }; }
 }
@@ -388,7 +501,10 @@ async function captchaOk(env, token, ip) {
 }
 
 /* ── AVISAME CUANDO HAYA ── un solo mail por anotación, cuando el producto se puede comprar */
-const noHay = (p, q) => p.disp === 'proximo' || (q !== null && q <= 0);
+/* Producto sin cantidad cargada: figura agotado, salvo que en el panel se elija venderlo sin límite. Los «a pedido» no necesitan stock */
+const SIN_STOCK = 'agotado';
+const sinCarga = (p, cfg) => p.disp !== 'pedido' && ((cfg.diseno || {}).sinStock || SIN_STOCK) !== 'libre';
+const noHay = (p, q, cfg) => p.disp === 'proximo' || (q === null ? sinCarga(p, cfg) : q <= 0);
 const AVISOS_DIA = 60;   // Resend gratis manda 100 por día: el resto queda para los mails de los pedidos
 async function avisame(req, env) {
   const b = await req.json().catch(() => ({})) || {}, id = String(b.id || '').slice(0, 60), email = String(b.email || '').trim().slice(0, 160).toLowerCase();
@@ -396,8 +512,8 @@ async function avisame(req, env) {
   if (!(await limite(env, 'avi:' + ipDe(req), 40, H))) return { ok: false, error: 'Demasiados intentos. Esperá un rato.' };
   const [cfg, s, t] = await Promise.all([leerConfig(env), env.DB.prepare('SELECT qty FROM stock WHERE id = ?').bind(id).first(), env.DB.prepare('SELECT COUNT(*) AS c FROM avisos WHERE email = ? AND enviado IS NULL').bind(email).first()]);
   const p = ((cfg && cfg.productos) || []).find(x => x.id === id);
-  if (!p) return { ok: false, error: 'Ese producto ya no está en la tienda.' };
-  if (!noHay(p, s ? s.qty : null)) return { ok: false, hay: true, error: '¡Ya hay stock! Recargá la página para comprarlo.' };
+  if (!p || p.oculto) return { ok: false, error: 'Ese producto ya no está en la tienda.' };
+  if (!noHay(p, s ? s.qty : null, cfg)) return { ok: false, hay: true, error: '¡Ya hay stock! Recargá la página para comprarlo.' };
   if (t.c >= 20) return { ok: false, error: 'Ya estás anotado en muchos productos.' };
   await env.DB.prepare('INSERT INTO avisos (prod, email, creado) SELECT ?1, ?2, ?3 WHERE NOT EXISTS (SELECT 1 FROM avisos WHERE prod = ?1 AND email = ?2 AND enviado IS NULL)').bind(id, email, Date.now()).run();
   return { ok: true };
@@ -414,7 +530,7 @@ async function avisarHay(env) {
   const Q = {}; S.results.forEach(x => { Q[x.id] = x.qty; }); let cupo = AVISOS_DIA - hoy.c;
   for (const { prod } of E) {
     const p = ((cfg && cfg.productos) || []).find(x => x.id === prod), q = prod in Q ? Q[prod] : null;
-    if (!p || noHay(p, q) || cupo <= 0) continue;
+    if (!p || p.oculto || noHay(p, q, cfg) || cupo <= 0) continue;
     const { results: L } = await env.DB.prepare('SELECT id, email FROM avisos WHERE prod = ? AND enviado IS NULL AND intentos < 3 ORDER BY id LIMIT ?').bind(prod, Math.min(cupo, q === null ? 40 : q * 3)).all(), M = mailHay(p, cfg);
     for (const a of L) {
       const t = Date.now(), r = await env.DB.prepare('UPDATE avisos SET enviado = ?, intentos = intentos + 1 WHERE id = ? AND enviado IS NULL').bind(t, a.id).run();   // se marca antes: nunca sale dos veces
@@ -465,7 +581,7 @@ async function calcTop(env) {
 /* Link para compartir un producto: WhatsApp e Instagram muestran su foto y precio, y a la persona la lleva a la tienda */
 async function paginaProducto(env, id) {
   const cfg = await leerConfig(env), p = ((cfg && cfg.productos) || []).find(x => x.id === id), casa = 'https://kioscocheckpoint.com.ar/';
-  if (!p) return Response.redirect(casa, 302);
+  if (!p || p.oculto) return Response.redirect(casa, 302);
   const u = casa + '?p=' + encodeURIComponent(p.id), f = (p.fotos || []).find(x => /^https:\/\//.test(x)) || casa + 'og.jpg', t = `${p.nombre} — ${plata(p.precio)}`, d = String(p.desc || 'Productos innovadores y artículos de moda. Retiro gratis en Caballito, CABA.').replace(/\s+/g, ' ').slice(0, 160);
   return new Response(`<!DOCTYPE html><html lang="es"><head><meta charset="utf-8"><title>${esc(t)}</title><meta name="description" content="${esc(d)}"><meta property="og:type" content="product"><meta property="og:site_name" content="Kiosco Checkpoint"><meta property="og:title" content="${esc(t)}"><meta property="og:description" content="${esc(d)}"><meta property="og:image" content="${esc(f)}"><meta property="og:url" content="${esc(u)}"><meta name="twitter:card" content="summary_large_image"><link rel="canonical" href="${esc(u)}"><meta http-equiv="refresh" content="0;url=${esc(u)}"></head><body style="background:#000;color:#fff;font-family:sans-serif"><a style="color:#39ff14" href="${esc(u)}">${esc(t)}</a></body></html>`,
     { headers: { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'public, max-age=300', 'Content-Security-Policy': "default-src 'none'; style-src 'unsafe-inline'", 'X-Content-Type-Options': 'nosniff' } });
@@ -495,7 +611,7 @@ async function crearPedido(req, env, ctx) {
   const G = {}; filas.results.forEach(f => { try { G[f.k] = JSON.parse(f.v); } catch (e) {} });
   const cfg = G.tienda;
   if (!cfg || !Array.isArray(cfg.productos)) return { ok: false, error: 'La tienda todavía no está publicada. Probá en un rato.' };
-  const P = {}; cfg.productos.forEach(p => { P[p.id] = p; });
+  const P = {}; cfg.productos.forEach(p => { if (!p.oculto) P[p.id] = p; });
   const items = b.items.map(i => ({ id: String(i.id || '').slice(0, 60), color: String(i.color || '').slice(0, 40), quantity: Math.floor(Number(i.quantity)) }));
   if (items.some(i => !P[i.id] || !(i.quantity >= 1))) return { ok: false, error: 'Un producto ya no está disponible. Recargá la página.' };
   const tot = agrupar(items);
@@ -547,6 +663,12 @@ async function crearPedido(req, env, ctx) {
   }
   if (entrega === 'correo') zona = 'Correo';
   const total = subtotal;
+  /* Lo que no tiene cantidad cargada no se vende (se elige en Precios & Stock) */
+  const cont = Object.keys(tot).filter(id => sinCarga(P[id], cfg));
+  if (cont.length) {
+    const hay = new Set((await env.DB.prepare(`SELECT id FROM stock WHERE qty IS NOT NULL AND id IN (${cont.map(() => '?').join(',')})`).bind(...cont).all()).results.map(x => x.id)), falta = cont.find(id => !hay.has(id));
+    if (falta) return { ok: false, error: 'sin_stock', id: falta, disponible: 0 };
+  }
   /* Si el precio cambió desde que el cliente armó el carrito, no se crea el pedido: se le muestra el nuevo total */
   if (b.total_visto !== undefined && Math.abs(total - Number(b.total_visto)) > 1) return { ok: false, error: 'precio_cambio', total };
 
@@ -631,7 +753,7 @@ async function accionAdmin(req, env) {
       if (['pendiente', 'vencido'].includes(p.estado)) return { ok: false, error: 'Este pedido no tiene un pago acreditado para devolver.' };
       const rr = await fetch(`https://api.mercadopago.com/v1/payments/${encodeURIComponent(p.mp_id)}/refunds`, { method: 'POST', headers: { Authorization: 'Bearer ' + env.MP_ACCESS_TOKEN, 'Content-Type': 'application/json', 'X-Idempotency-Key': 'dev-' + p.numero }, body: '{}' });
       const jj = await rr.json().catch(() => ({}));
-      if (!rr.ok) { console.log('MP DEVOLUCION ERROR', rr.status, JSON.stringify(jj)); return { ok: false, error: 'Mercado Pago no hizo la devolución: ' + mpMotivo(rr.status, jj) + '. El pedido NO se canceló.' }; }
+      if (!rr.ok) { console.log('MP DEVOLUCION ERROR', rr.status, JSON.stringify(jj)); await anotarError(env, 'Mercado Pago', 'No se pudo devolver un pago: ' + mpMotivo(rr.status, jj), '', p.numero); return { ok: false, error: 'Mercado Pago no hizo la devolución: ' + mpMotivo(rr.status, jj) + '. El pedido NO se canceló.' }; }
       dev = Number(jj.amount) || p.total;
     }
     /* Recién ahora, con la plata ya devuelta, se cancela y vuelve el stock */
@@ -655,10 +777,12 @@ async function accionAdmin(req, env) {
   } else if (b.accion === 'factura') {
     const f = String(b.factura || '').trim().slice(0, 500);
     if (!(await up('factura = ?', f))) return CAMBIO;
-    if (!f) return { ok: true };
-    m = await avisar(env, await recargar(), 'factura');
+    if (f) m = await avisar(env, await recargar(), 'factura');
   } else return { ok: false, error: 'Acción desconocida' };
 
+  const q = await recargar();
+  if (b.accion !== 'cancelar') await anotarCambios(env, [{ g: 'pedido', ref: p.numero, nombre: p.nombre, campo: { estado: 'Estado', envio: 'Costo de envío', seguimiento: 'N° de seguimiento', factura: 'Factura' }[b.accion],
+    antes: b.accion === 'estado' ? p.estado : b.accion === 'envio' ? (p.envio_costo ? plata(p.envio_costo) : '') : p[b.accion], desp: b.accion === 'estado' ? q.estado : b.accion === 'envio' ? plata(q.envio_costo) : q[b.accion] }], await quien(env));
   return { ok: true, mail: !!(m && m.ok), mailError: m && !m.ok ? m.error : undefined };
 }
 
@@ -697,7 +821,7 @@ async function crearPreferencia(req, env) {
     method: 'POST', headers: { Authorization: 'Bearer ' + env.MP_ACCESS_TOKEN, 'Content-Type': 'application/json' }, body: JSON.stringify(pref)
   });
   const j = await r.json().catch(() => ({}));
-  if (!r.ok || !j.init_point) { console.log('MP PREFERENCIA ERROR', r.status, JSON.stringify(j)); return { ok: false, error: 'Mercado Pago no respondió bien', detalle: mpMotivo(r.status, j) }; }
+  if (!r.ok || !j.init_point) { console.log('MP PREFERENCIA ERROR', r.status, JSON.stringify(j)); await anotarError(env, 'Mercado Pago', 'No se pudo abrir el pago: ' + mpMotivo(r.status, j), 'Un cliente no pudo pagar.'); return { ok: false, error: 'Mercado Pago no respondió bien', detalle: mpMotivo(r.status, j) }; }
   return { ok: true, init_point: j.init_point };
 }
 
@@ -715,6 +839,7 @@ async function procesarPago(env, id, ctx) {
     if (q && !['cancelado', 'revisar'].includes(q.estado)) {
       const nota = `Mercado Pago marcó el pago ${id} como "${status}" (devolución, contracargo o reclamo). No entregues sin revisar.`;
       const u = await env.DB.prepare("UPDATE pedidos SET estado = 'revisar', nota = ? WHERE n = ? AND estado = ?").bind(nota, q.n, q.estado).run();
+      if (u.meta.changes) await anotarCambios(env, [{ g: 'pedido', ref, nombre: q.nombre, campo: 'Devolución o reclamo en Mercado Pago', antes: q.estado, desp: 'revisar' }], 'Mercado Pago');
       if (u.meta.changes) luego(async () => {
         await avisarCelu(env, 'revisar', `⚠️ ${status} en ${ref}`, 'Devolución, contracargo o reclamo en Mercado Pago. No entregues sin revisar.', 5);
         await avisarDueno(env, `⚠️ ${status} en el pedido ${ref}`, '<p>' + esc(nota) + '</p>');
@@ -723,7 +848,7 @@ async function procesarPago(env, id, ctx) {
   }
   if (status !== 'approved' || !ref) return { status, amount, ref };
   const p = parse(await env.DB.prepare('SELECT * FROM pedidos WHERE numero = ?').bind(ref).first());
-  if (!p) { console.log('PAGO sin pedido', ref); return { status, amount, ref }; }
+  if (!p) { console.log('PAGO sin pedido', ref); await anotarError(env, 'Mercado Pago', 'Llegó un pago que no corresponde a ningún pedido', 'Pago ' + id + ' · ' + ref); return { status, amount, ref }; }
   if (p.mp_id === String(id)) return { status, amount, ref };           // ya procesado
   if (['pendiente', 'vencido'].includes(p.estado)) {
     const raro = Math.abs(amount - p.total) > 1 || x.currency_id !== 'ARS';
@@ -731,6 +856,7 @@ async function procesarPago(env, id, ctx) {
     /* Mercado Pago avisa varias veces y el cliente vuelve al mismo tiempo: gana uno solo, así no hay doble descuento ni mails repetidos */
     const u = await env.DB.prepare('UPDATE pedidos SET estado = ?, mp_id = ?, reservado = 1, vence = NULL, nota = ? WHERE n = ? AND estado = ?').bind(raro ? 'revisar' : 'confirmado', String(id), nota, p.n, p.estado).run();
     if (!u.meta.changes) return procesarPago(env, id, ctx);   // cambió recién (por ejemplo, justo venció): se vuelve a mirar
+    await anotarCambios(env, [{ g: 'pedido', ref, nombre: p.nombre, campo: raro ? 'Pago con un monto distinto' : 'Pago aprobado: ' + plata(amount), antes: p.estado, desp: raro ? 'revisar' : 'confirmado' }], 'Mercado Pago');
     if (!p.reservado) {
       if ((await reservar(env, p.items)).ok) await movs(env, p.items, -1, 'Pago tardío: stock reservado de nuevo', p.numero);
       else { await forzar(env, p.items, 'Pago tardío sin stock suficiente', p.numero); nota = (nota ? nota + ' ' : '') + 'El pago llegó con la reserva vencida y no alcanzaba el stock: revisalo.'; await env.DB.prepare('UPDATE pedidos SET nota = ? WHERE n = ?').bind(nota, p.n).run(); }
@@ -770,6 +896,7 @@ async function arrepentimiento(req, env) {
   const codigo = 'AR-' + pad(r.meta.last_row_id);
   await env.DB.prepare('UPDATE arrepentimientos SET codigo = ? WHERE id = ?').bind(codigo, r.meta.last_row_id).run();
   await mail(env, p.email, `Constancia de arrepentimiento ${codigo}`, htmlArrep(p, codigo, ahora, await leerConfig(env)), p.numero);
+  await anotarCambios(env, [{ g: 'pedido', ref: p.numero, nombre: p.nombre, campo: 'Pidió arrepentimiento ' + codigo, desp: motivo }], 'Cliente');
   await avisarCelu(env, 'arrepentimiento', `Arrepentimiento ${codigo}`, `Pedido ${p.numero} · ${plata(p.total)}`);
   await avisarDueno(env, `Arrepentimiento ${codigo} — pedido ${p.numero}`,
     `<p>${esc(p.nombre)} · ${esc(p.email)}<br>Pedido ${esc(p.numero)} · ${plata(p.total)}${motivo ? '<br>Motivo: ' + esc(motivo) : ''}</p><p>Gestionalo y marcalo como resuelto en el panel.</p>`);
@@ -883,7 +1010,7 @@ async function dashboard(env) {
   const suma = (a, f) => a.filter(f).reduce((x, p) => x + p.total, 0), cuenta = (a, f) => a.filter(f).length;
   const hoy = p => p.creado >= hoy0, sem = p => p.creado >= hoy0 - 6 * DIA, mes = p => p.creado >= mes0;
   const dias = []; for (let i = 13; i >= 0; i--) { const d0 = hoy0 - i * DIA; dias.push({ dia: diaAR(d0), total: suma(results, p => p.creado >= d0 && p.creado < d0 + DIA) }); }
-  const top = {}; results.filter(mes).forEach(p => JSON.parse(p.items || '[]').forEach(i => { const k = i.id; top[k] = top[k] || { nombre: (i.title || '').replace(/ \([^)]*\)$/, ''), unidades: 0, total: 0 }; top[k].unidades += i.quantity; top[k].total += i.quantity * i.unit_price; }));
+  const top = {}; results.filter(mes).forEach(p => JSON.parse(p.items || '[]').forEach(i => { const k = i.id; top[k] = top[k] || { id: k, nombre: (i.title || '').replace(/ \([^)]*\)$/, ''), unidades: 0, total: 0 }; top[k].unidades += i.quantity; top[k].total += i.quantity * i.unit_price; }));
   const gan = gananciaDe(results.filter(mes), KM);
   const ventasMes = suma(results, mes), nMes = cuenta(results, mes);
   return { ok: true,
@@ -907,7 +1034,7 @@ async function rutas(req, env, ctx) {
     let id = url.searchParams.get('data.id') || url.searchParams.get('id'), tipo = url.searchParams.get('type') || url.searchParams.get('topic');
     if (M === 'POST') { const b = await req.json().catch(() => ({})); id = id || (b.data && b.data.id); tipo = tipo || b.type || b.topic; }
     /* Si no se pudo consultar el pago, se contesta 500 a propósito: así Mercado Pago vuelve a avisar y no se pierde ninguno */
-    if (env.DB && id && (!tipo || tipo === 'payment')) { try { await prep(env); await procesarPago(env, id, ctx); } catch (e) { console.log('PAGO error', e.message); return new Response('reintentar', { status: 500 }); } }
+    if (env.DB && id && (!tipo || tipo === 'payment')) { try { await prep(env); await procesarPago(env, id, ctx); } catch (e) { console.log('PAGO error', e.message); await anotarError(env, 'Mercado Pago', 'No se pudo consultar un pago: ' + e.message, 'Pago ' + id + '. Mercado Pago va a volver a avisar.'); return new Response('reintentar', { status: 500 }); } }
     return new Response('ok');
   }
 
@@ -929,7 +1056,22 @@ async function rutas(req, env, ctx) {
   if (M === 'GET' && r.startsWith('/p/')) { let id = ''; try { id = decodeURIComponent(r.slice(3)); } catch (e) {} return paginaProducto(env, id); }
   if (M === 'POST' && r === '/avisame') return J(req, env, await avisame(req, env));
   if (M === 'POST' && r === '/cupon') return J(req, env, await verCupon(req, env));
-  if (M === 'POST' && r === '/pedido') return J(req, env, await crearPedido(req, env, ctx));
+  if (M === 'POST' && r === '/pedido') {
+    const x = await crearPedido(req, env, ctx);
+    if (!x.ok && ['sin_stock', 'precio_cambio', 'cupon'].includes(x.error)) ctx.waitUntil((async () => {
+      const p = x.id && ((await leerConfig(env)).productos || []).find(z => z.id === x.id);
+      await anotarError(env, 'Compra frenada', x.error === 'sin_stock' ? `Quisieron comprar «${p ? String(p.nombre).trim() : x.id}» y no alcanzaba el stock` : x.error === 'cupon' ? 'Un cupón ya no tenía usos o no servía para esa compra' : 'Un cliente tenía el precio viejo y tuvo que confirmar de nuevo', x.error === 'sin_stock' ? 'Quedaban ' + x.disponible : x.detalle, x.id);
+    })().catch(() => {}));
+    return J(req, env, x);
+  }
+  /* Errores de la página que ve el cliente: pocos por visita y sin datos personales */
+  if (M === 'POST' && r === '/error') {
+    if (await limite(env, 'err:' + ipDe(req), 10, H)) {
+      const b = await req.json().catch(() => ({})), c = await env.DB.prepare("SELECT COUNT(*) AS c FROM errores WHERE origen = 'Página'").first();
+      if (b && b.msg && c.c < 100) await anotarError(env, 'Página', String(b.msg), [b.donde, b.nav].filter(Boolean).map(z => String(z).slice(0, 160)).join(' · '));
+    }
+    return J(req, env, { ok: true });
+  }
   if (M === 'POST' && r === '/crear') {
     if (!(await limite(env, 'mp:' + ipDe(req), 60, H))) return J(req, env, { ok: false, error: 'Demasiados intentos. Esperá un rato.' });
     return J(req, env, await crearPreferencia(req, env));
@@ -943,7 +1085,7 @@ async function rutas(req, env, ctx) {
   /* ── ADMIN ── */
   if (r.startsWith('/admin/')) {
     const a = await esAdmin(req, env);
-    if (a === 'bloqueado') return J(req, env, { ok: false, error: 'Demasiadas contraseñas incorrectas. Esperá 15 minutos.' }, 429);
+    if (a === 'bloqueado') { ctx.waitUntil(anotarError(env, 'Seguridad', 'Bloqueamos a alguien por poner mal la contraseña del panel 8 veces', 'IP ' + ipDe(req))); return J(req, env, { ok: false, error: 'Demasiadas contraseñas incorrectas. Esperá 15 minutos.' }, 429); }
     if (!a) return J(req, env, { ok: false, error: 'Contraseña incorrecta' }, 401);
     if (r === '/admin/login') {   // trae todo lo que el panel necesita para abrir, en un solo viaje
       const b = await req.json().catch(() => ({}));
@@ -964,6 +1106,16 @@ async function rutas(req, env, ctx) {
     if (r === '/admin/pedido' && M === 'POST') return J(req, env, await accionAdmin(req, env));
     if (r === '/admin/dashboard') return J(req, env, await dashboard(env));
     if (r === '/admin/mail-muestra' && M === 'POST') { const b = await req.json().catch(() => ({})); return J(req, env, await muestraMail(env, String(b.tipo || ''), !!b.enviar)); }
+    if (r === '/admin/cambios') return J(req, env, await historial(env, url.searchParams));
+    if (r === '/admin/errores' && M === 'GET') {
+      const c = (await env.DB.prepare('SELECT COUNT(*) AS c FROM errores WHERE visto = 0').first()).c;
+      return J(req, env, url.searchParams.get('n') ? { ok: true, nuevos: c } : { ok: true, nuevos: c, items: (await env.DB.prepare('SELECT * FROM errores ORDER BY visto, t DESC LIMIT 200').all()).results });
+    }
+    if (r === '/admin/errores' && M === 'POST') {
+      const b = await req.json().catch(() => ({}));
+      if (b.todos) await env.DB.prepare('UPDATE errores SET visto = 1').run(); else if (b.k) await env.DB.prepare('UPDATE errores SET visto = ? WHERE k = ?').bind(b.visto === false ? 0 : 1, String(b.k)).run();
+      return J(req, env, { ok: true });
+    }
     if (r === '/admin/movs') {
       const { results } = await env.DB.prepare('SELECT * FROM movs ORDER BY id DESC LIMIT 500').all();
       return J(req, env, { ok: true, items: results });
@@ -982,11 +1134,13 @@ async function rutas(req, env, ctx) {
       const monto = Number(b.monto), fecha = /^\d{4}-\d{2}-\d{2}$/.test(b.fecha || '') ? b.fecha : diaAR(Date.now());
       if (!(monto > 0)) return J(req, env, { ok: false, error: 'Poné un monto mayor a 0' });
       await env.DB.prepare('INSERT INTO gastos (fecha, categoria, detalle, monto, creado) VALUES (?, ?, ?, ?, ?)').bind(fecha, String(b.categoria || 'Otros').slice(0, 40), String(b.detalle || '').slice(0, 200), monto, Date.now()).run();
+      await anotarCambios(env, [{ g: 'gasto', ref: 'tab:gastos', nombre: 'Gasto: ' + (b.detalle || b.categoria || 'Otros'), campo: 'Gasto anotado', desp: plata(monto) }], await quien(env));
       return J(req, env, { ok: true });
     }
     if (r === '/admin/gasto-borrar' && M === 'POST') {
       const b = await req.json().catch(() => ({}));
-      await env.DB.prepare('DELETE FROM gastos WHERE id = ?').bind(Number(b.id)).run();
+      const gv = await env.DB.prepare('DELETE FROM gastos WHERE id = ? RETURNING fecha, detalle, categoria, monto').bind(Number(b.id)).first();
+      if (gv) await anotarCambios(env, [{ g: 'gasto', ref: 'tab:gastos', nombre: 'Gasto: ' + (gv.detalle || gv.categoria), campo: 'Gasto borrado', antes: plata(gv.monto), ruta: ['g'], crudo: gv }], await quien(env));
       return J(req, env, { ok: true });
     }
     if (r === '/admin/push' && M === 'GET') return J(req, env, { ok: true, push: (await leerPrivado(env, 'push')) || null });
@@ -1027,6 +1181,8 @@ async function rutas(req, env, ctx) {
     if (r === '/admin/arrepentimiento' && M === 'POST') {
       const b = await req.json().catch(() => ({}));
       await env.DB.prepare("UPDATE arrepentimientos SET estado = 'resuelto', nota = ? WHERE id = ?").bind(String(b.nota || ''), Number(b.id)).run();
+      const av = await env.DB.prepare('SELECT codigo, numero, nombre FROM arrepentimientos WHERE id = ?').bind(Number(b.id)).first();
+      if (av) await anotarCambios(env, [{ g: 'pedido', ref: av.numero, nombre: av.nombre, campo: 'Arrepentimiento ' + av.codigo, antes: 'nuevo', desp: 'resuelto' }], await quien(env));
       return J(req, env, { ok: true });
     }
     if (r === '/admin/stock' && M === 'GET') {
@@ -1055,7 +1211,7 @@ async function rutas(req, env, ctx) {
         const r = await env.DB.batch(L), H2 = [];
         for (const [k, x] of quien.entries()) {
           if (!r[k].meta.changes) { const f = await env.DB.prepare('SELECT qty FROM stock WHERE id = ?').bind(x.id).first(); conflictos.push({ id: x.id, ahora: f ? f.qty : null }); continue; }
-          H2.push(env.DB.prepare('INSERT INTO movs (t, prod, delta, queda, motivo, ref) VALUES (?, ?, ?, ?, ?, NULL)').bind(Date.now(), x.id, x.q === null ? 0 : x.antes === null ? x.q : x.q - x.antes, x.q, x.q === null ? 'Pasó a sin límite' : x.antes === null ? 'Carga inicial' : 'Carga manual'));
+          H2.push(env.DB.prepare('INSERT INTO movs (t, prod, delta, queda, motivo, ref) VALUES (?, ?, ?, ?, ?, NULL)').bind(Date.now(), x.id, x.q === null ? 0 : x.antes === null ? x.q : x.q - x.antes, x.q, x.q === null ? 'Se borró la cantidad' : x.antes === null ? 'Carga inicial' : 'Carga manual'));
         }
         if (H2.length) await env.DB.batch(H2);
       }
@@ -1065,9 +1221,17 @@ async function rutas(req, env, ctx) {
     if (r === '/admin/avisos' && M === 'GET') return J(req, env, { ok: true, avisos: (await env.DB.prepare('SELECT id, prod, email, creado, enviado, intentos FROM avisos ORDER BY id DESC LIMIT 1000').all()).results });
     if (r === '/admin/avisos' && M === 'POST') { const b = await req.json().catch(() => ({})); await env.DB.prepare('DELETE FROM avisos WHERE id = ?').bind(Number(b.borrar) || 0).run(); return J(req, env, { ok: true }); }
     if (r === '/admin/cupones' && M === 'GET') return J(req, env, { ok: true, cupones: await listaCupones(env) });
-    if (r === '/admin/cupones' && M === 'POST') { if (!(await tengoCandado(env, req))) return J(req, env, OCUPADO); const x = await guardarCupon(env, await req.json().catch(() => ({}))); return J(req, env, x.ok ? { ok: true, cupones: await listaCupones(env) } : x); }
+    if (r === '/admin/cupones' && M === 'POST') { if (!(await tengoCandado(env, req))) return J(req, env, OCUPADO); const cb = await req.json().catch(() => ({})), ck = COD(cb.codigo), cv = (await leerCupones(env))[ck], x = await guardarCupon(env, cb);
+      if (x.ok) { const tx = c => c ? (c.tipo === 'fijo' ? plata(c.valor) : c.valor + '%') + (c.min ? ' · desde ' + plata(c.min) : '') + (c.max ? ' · ' + c.max + ' usos' : '') + (c.vence ? ' · vence ' + c.vence : '') + (c.on === false ? ' · en pausa' : '') : '', cn = (await leerCupones(env))[ck]; await anotarCambios(env, [{ g: 'cupon', ref: 'tab:cupones', nombre: 'Cupón ' + ck, campo: cb.borrar ? 'Cupón borrado' : cv ? 'Cupón cambiado' : 'Cupón creado', antes: tx(cv), desp: tx(cn), ...(cv ? { ruta: ['cu', ck], crudo: cv } : {}) }], await quien(env)); }
+      return J(req, env, x.ok ? { ok: true, cupones: await listaCupones(env) } : x); }
     if (r === '/admin/costos' && M === 'GET') return J(req, env, { ok: true, ...(await leerCostos(env)) });
-    if (r === '/admin/costos' && M === 'POST') { if (!(await tengoCandado(env, req))) return J(req, env, OCUPADO); return J(req, env, await guardarCosto(env, await req.json().catch(() => ({})))); }
+    if (r === '/admin/costos' && M === 'POST') { if (!(await tengoCandado(env, req))) return J(req, env, OCUPADO); const cb = await req.json().catch(() => ({})), a0 = await leerCostos(env), x = await guardarCosto(env, cb);
+      if (x.ok) {
+        const pl = v => v === undefined || v === null ? '' : plata(v), id = cb.id && String(cb.id), dis = await quien(env);
+        if (id && a0.costos[id] !== x.costos[id]) await anotarSeguido(env, { g: 'costo', ref: id, nombre: (((await leerConfig(env)) || { productos: [] }).productos.find(p => p.id === id) || {}).nombre || 'Producto', campo: 'Costo', antes: pl(a0.costos[id]), desp: pl(x.costos[id]), ruta: ['k', id], crudo: a0.costos[id] }, dis);
+        if (cb.mp !== undefined && a0.mp !== x.mp) await anotarSeguido(env, { g: 'costo', ref: 'tab:precios', nombre: 'Costos', campo: 'Comisión de Mercado Pago', antes: a0.mp + '%', desp: x.mp + '%', ruta: ['km'], crudo: a0.mp }, dis);
+      }
+      return J(req, env, x); }
     if (r === '/admin/lock' && M === 'POST') return J(req, env, await candado(env, req, await req.json().catch(() => ({}))));
     if (r === '/admin/borrador' && M === 'GET') { const B = await leerPrivado(env, 'borrador'); return J(req, env, { ok: true, borrador: B && B.cfg ? B : null }); }
     if (r === '/admin/borrador' && M === 'POST') {
@@ -1092,12 +1256,18 @@ async function rutas(req, env, ctx) {
       const base = b.base === undefined || b.base === null ? null : Number(b.base) || 0;
       if (fila && base !== null && base !== actual) return J(req, env, { ok: false, error: 'conflicto', v: actual, t: fila.t });
       const nv = Math.max(Date.now(), actual + 1), num = act.nv + 1; b.config.v = nv; b.config.nv = num;   // v = fecha · nv = número de versión
+      const previa = fila ? await leerConfig(env) : null;
       const res = await env.DB.batch([
         fila ? env.DB.prepare("UPDATE config SET v = ?, t = ? WHERE k = 'tienda' AND COALESCE(json_extract(v, '$.v'), 0) = ?").bind(JSON.stringify(b.config), Date.now(), actual)
           : env.DB.prepare("INSERT INTO config (k, v, t) VALUES ('tienda', ?, ?) ON CONFLICT(k) DO NOTHING").bind(JSON.stringify(b.config), Date.now()),
         env.DB.prepare("DELETE FROM config WHERE k = 'borrador' AND EXISTS (SELECT 1 FROM config WHERE k = 'tienda' AND json_extract(v, '$.v') = ?)").bind(nv)]);   // lo publicado ya no es borrador
       if (res[0].meta.changes !== 1) { const f2 = await env.DB.prepare(VERSION).first(); return J(req, env, { ok: false, error: 'conflicto', v: verDe(f2).v, t: f2 && f2.t }); }
       ctx.waitUntil(avisarHay(env));
+      ctx.waitUntil((async () => {
+        const dis = await quien(env); if (!previa) return anotarCambios(env, [{ g: 'tienda', nombre: 'Tienda', campo: 'Primera publicación' }], dis, num);
+        const L = difConfig(previa, b.config), M2 = L.slice(0, 150); if (L.length > 150) M2.push({ g: 'tienda', nombre: 'Tienda', campo: 'y ' + (L.length - 150) + ' cambios más en la misma publicación' });
+        await anotarCambios(env, M2, dis, num);
+      })().catch(e => console.log('CAMBIOS error', e.message)));
       return J(req, env, { ok: true, v: nv, nv: num });
     }
     if (r === '/admin/media' && M === 'POST') return J(req, env, await subirMedia(req, env));
@@ -1112,7 +1282,7 @@ async function rutas(req, env, ctx) {
       const stk = (await env.DB.prepare('SELECT id, qty FROM stock').all()).results;
       const gas = (await env.DB.prepare('SELECT * FROM gastos ORDER BY fecha').all()).results;
       const mv = (await env.DB.prepare('SELECT * FROM movs ORDER BY id').all()).results;
-      return J(req, env, { ok: true, generado: new Date().toISOString(), pedidos: ped, arrepentimientos: arr, stock: stk, gastos: gas, avisos: (await env.DB.prepare('SELECT * FROM avisos ORDER BY id').all()).results, movimientos: mv, costos: await leerCostos(env), cupones: await leerCupones(env), config: await leerConfig(env) });
+      return J(req, env, { ok: true, generado: new Date().toISOString(), pedidos: ped, arrepentimientos: arr, stock: stk, gastos: gas, avisos: (await env.DB.prepare('SELECT * FROM avisos ORDER BY id').all()).results, movimientos: mv, cambios: (await env.DB.prepare('SELECT * FROM cambios ORDER BY id').all()).results, problemas: (await env.DB.prepare('SELECT * FROM errores ORDER BY t').all()).results, costos: await leerCostos(env), cupones: await leerCupones(env), config: await leerConfig(env) });
     }
   }
   return J(req, env, { ok: false, error: 'Ruta desconocida' }, 404);
@@ -1121,7 +1291,7 @@ async function rutas(req, env, ctx) {
 export default {
   async fetch(req, env, ctx) {
     try { return await rutas(req, env, ctx); }
-    catch (e) { console.log('ERROR', e.stack || e.message); return J(req, env, { ok: false, error: 'Error interno. Probá de nuevo en un rato.' }, 500); }
+    catch (e) { console.log('ERROR', e.stack || e.message); ctx.waitUntil(anotarError(env, 'Servidor', e.message, new URL(req.url).pathname)); return J(req, env, { ok: false, error: 'Error interno. Probá de nuevo en un rato.' }, 500); }
   },
-  async scheduled(ev, env, ctx) { if (env.DB) { await prep(env); ctx.waitUntil(barrer(env).then(() => Promise.all([limpiar(env), calcTop(env), avisarHay(env)]))); } }
+  async scheduled(ev, env, ctx) { if (env.DB) { await prep(env); ctx.waitUntil(barrer(env).then(() => Promise.all([limpiar(env), calcTop(env), avisarHay(env)])).catch(e => anotarError(env, 'Servidor', 'Tarea automática: ' + e.message))); } }
 };

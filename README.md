@@ -280,6 +280,42 @@ En **Portada & Promos → Secciones** están los carteles, videos, textos, burbu
 - **Carrito:** queda guardado 30 días en el navegador del cliente.
 - **Compartir:** cada ficha tiene su link (`api…/p/ID`), que en WhatsApp muestra foto y precio y lleva a la tienda.
 
+## Cómo está ordenado el panel
+
+| Menú | Adentro |
+| --- | --- |
+| Inicio | Dashboard · Gastos |
+| Productos | Precios & Stock · Cupones |
+| Pedidos | Pedidos (activos e historial) · Arrepentimientos |
+| Mi página | Portada & Promos · Diseño |
+| Cobros y envíos | Mercado Pago · Envíos |
+| Avisos | Emails · Notif. Push |
+| Historial y reportes | Todos los cambios · Reportes de problemas |
+| Ajustes | Comercio, burbuja de WhatsApp, carrito, legales y copias |
+
+## Precios & Stock
+
+Cada producto ocupa una línea, con precio y stock para cambiar ahí mismo. Al tocarlo se abre lo demás en menús: fotos, descripción, costo y margen, colores y relacionados. Se abre de a uno.
+
+- **+ Agregar productos:** elegís varias fotos juntas y se arma una fila por cada una. Completás nombre y precio y los agregás todos. Las filas sin terminar no se pierden si se recarga.
+- **Varios a la vez:** tildá productos para subir o bajar precios en %, cargar stock, ponerles categoría, ocultarlos o volver a mostrarlos. Se puede deshacer antes de publicar.
+- **Categorías:** se crean, renombran, ordenan y borran desde el recuadro **Categorías**, o desde cada producto.
+- **Sin stock cargado:** el producto figura **agotado** (también lo controla el Worker). Se cambia en «Si no cargo el stock». Los «A pedido» se venden igual.
+- **Oculto:** no se ve ni se puede comprar, pero no se borra.
+
+## Pedidos
+
+**Activos** e **Historial de pedidos** (entregados, cancelados y vencidos), con buscador. Cada uno tiene las fotos de lo que compró, WhatsApp con el mensaje escrito según el estado, Imprimir y su propio historial.
+
+## Historial y reportes
+
+**Todos los cambios:** precios, fotos, textos, colores, stock, categorías, diseño, ajustes, cupones, costos, gastos, ventas y estados de cada pedido, con fecha, versión y el valor anterior. Los nombres son enlaces: un producto lleva a su lugar en Precios & Stock y `#CP-0004` lleva al pedido. Se filtra, se busca y se baja en Excel.
+
+- **Volver atrás** recupera el valor anterior: queda en el borrador hasta **Guardar y publicar**. Costos, cupones y gastos vuelven al instante. El stock y los pedidos no se vuelven atrás desde acá.
+- Las ventas y los movimientos de stock figuran desde siempre; el resto, desde que se actualizó el Worker. Se guarda 2 años.
+
+**Reportes de problemas:** mails que no salieron, pagos con problemas, compras frenadas por falta de stock, errores de la página en el celular de un cliente (sin datos personales) y contraseñas mal puestas. Si algo se repite, suma en la misma línea.
+
 ## Para revisar en tu tienda
 
 En **Dashboard**, arriba de todo, el panel avisa lo que se contradice o falta: carteles que prometen envíos con los envíos apagados, dos WhatsApp distintos, nombres repetidos, productos sin foto, descripción, stock o categoría, y stocks muy altos. Cada aviso tiene un botón que te lleva a corregirlo; la ✕ lo descarta en ese navegador.
