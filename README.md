@@ -329,21 +329,28 @@ En **Dashboard**, arriba de todo, el panel avisa lo que se contradice o falta: c
 
 ## Carrusel 3D
 
-**Portada & Promos → Carruseles 3D → + Agregar.** Se pone donde quieras (arriba, entre secciones o entre los productos), se mueve arrastrando y podés tener varios.
+**Mi página → Portada & Promos → Carruseles 3D.** El panel se divide en cinco menús y se puede minimizar entero.
 
-- **Diseños:** Anillo, Vitrina (la del medio gira 360°), Plataforma y Cinta infinita.
-- **Se elige:** fondo, color de la luz, aro en el piso, velocidad, sentido, grosor, alto, título, flechas, y si muestra nombre, precio y botón.
-- **El cliente** lo gira con el dedo o las flechas. Tocar el objeto de adelante abre su ficha.
-- Las 7 pistolas de agua ya vienen incluidas, en `docs/3d/`.
+- **Productos:** arriba están los que ya muestra (se ordenan con ▲ ▼ y se sacan con ✕) y abajo todos los demás. Al tocar **+ Agregar**, el 3D **se hace solo con la foto que ya tiene el producto**: se le saca el fondo y se le da volumen. También puede mostrar todos los que tienen 3D o una categoría entera. Máximo 16 por carrusel.
+- **Crear uno por cada categoría:** arma un carrusel por categoría, con el estilo del primero, y hace el 3D de lo que falte.
+- **Estilo:** ocho estilos listos (abanico, anillo, vitrina, plataforma, cinta, degradado, atardecer y blanco).
+- **Fondo y luz**, **Título, datos y botón** y **Movimiento y tamaño:** los ajustes finos.
 
-**Agregar un producto en 3D:**
+En **✏️ Editar 3D**, de cada producto:
 
-1. Sacale una foto **de costado**, entero, sin que lo tape la mano.
-2. Quitale el fondo. En iPhone: mantené apretado el objeto en la foto → Compartir → Guardar imagen. En cualquier equipo: remove.bg. Si el fondo es liso (una pared, una hoja), no hace falta: se lo saca el panel.
-3. En el carrusel, buscá el producto en la lista y tocá **Subir**. El volumen se arma solo.
-4. **Guardar y publicar.**
+- **Borrar partes:** una goma para sacar la mano o restos del fondo.
+- **Usar otra de sus fotos** o **Subir otra foto**.
+- **Es redondo:** para vasos, botellas y pelotas (se marca solo por el nombre).
+- **Colores:** se elige qué foto es cada color. El cliente toca el color en el carrusel, cambia el objeto y lo agrega al carrito.
 
-El volumen se calcula a partir de la silueta de una sola foto: el dorso es el espejo del frente. No es un escaneo y no usa archivos `.glb`. En un equipo sin 3D se ven las fotos en fila. El motor (`docs/c3d.js`) se baja solo si hay un carrusel en la página.
+El recorte lo hace un modelo chico que corre en tu navegador (carpeta `docs/ia/`, unos 20 MB; solo la baja el panel, nunca los clientes). Las fotos con fondo blanco o liso salen casi perfectas; con la mano, puede quedar un pedazo para borrar. El dorso es el espejo del frente. En un equipo sin 3D se ven las fotos en fila.
+
+Licencias: [ONNX Runtime Web](https://github.com/microsoft/onnxruntime) (MIT) y [U²-Net](https://github.com/xuebinqin/U-2-Net) (Apache 2.0).
+
+## Fotos de los productos
+
+- En la ficha, la foto se ve siempre **entera**. En la lista se puede mover, achicar o agrandar con **Ajustar → Tamaño**.
+- Si la foto tiene fondo blanco o liso, el recuadro toma ese color y no se nota el borde.
 
 ## Cupones de descuento
 

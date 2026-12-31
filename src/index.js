@@ -12,6 +12,7 @@ const H = 36e5, DIA = 864e5, AR = -3 * H;
 const TZ = 'America/Argentina/Buenos_Aires';
 const MAX_MEDIA = 60 * 1024 * 1024;
 const LOGO = 'https://kioscocheckpoint.com.ar/logo.png';   // logo de los mails
+const VERSION_WORKER = '2026-12-31';   // se ve en /salud: sirve para saber si Cloudflare tiene este archivo
 const MAX_UNIDADES = 30;          // tope por producto en un pedido (evita que alguien acapare el stock)
 const MAX_PENDIENTES_EMAIL = 2;   // pedidos sin pagar a la vez por email
 
@@ -127,7 +128,7 @@ async function anotarError(env, origen, msg, det, ref) {
 }
 const vacio = v => v === undefined || v === null || v === '' || v === false || (Array.isArray(v) && !v.length) || (typeof v === 'object' && !Array.isArray(v) && !Object.keys(v).length);
 const igualV = (a, b) => (vacio(a) && vacio(b)) || JSON.stringify(a) === JSON.stringify(b);
-const PCAMPOS = { nombre: 'Nombre', precio: 'Precio', antes: 'Precio tachado', desc: 'Descripción', tag: 'Etiqueta', ojo: 'Aviso importante', cat: 'Categoría', disp: 'Disponibilidad', plazo: 'Plazo de entrega', promo: 'En promociones', oculto: 'Oculto en la tienda', tiers: 'Precio por cantidad', colores: 'Colores', rel: 'Relacionados', tam: 'Tamaño en la página', emoji: 'Emoji', img3d: 'Foto 3D', fcol: 'Color de cada foto', encs: 'Encuadre de fotos' };
+const PCAMPOS = { nombre: 'Nombre', precio: 'Precio', antes: 'Precio tachado', desc: 'Descripción', tag: 'Etiqueta', ojo: 'Aviso importante', cat: 'Categoría', disp: 'Disponibilidad', plazo: 'Plazo de entrega', promo: 'En promociones', oculto: 'Oculto en la tienda', tiers: 'Precio por cantidad', colores: 'Colores', rel: 'Relacionados', tam: 'Tamaño en la página', emoji: 'Emoji', img3d: 'Foto 3D', fcol: 'Color de cada foto', encs: 'Encuadre de fotos', img3c: 'Colores en 3D', red3: 'Forma del 3D' };
 const DISPO = { pedido: 'A pedido', proximo: 'Próximo lanzamiento' };
 const TIENDA = [['productos', ''], ['portada', 'Portada', 'portada'], ['promos', 'Promos', 'portada'], ['bloques', 'Sección', 'portada'], ['categorias', 'Categorías', 'portada'], ['diseno', 'Diseño', 'diseno'], ['envios', 'Envíos', 'envios'], ['pagos', 'Medio de pago', 'mp'], ['mp', 'Mercado Pago', 'mp'], ['carrito', 'Carrito', 'ajustes'], ['burbuja', 'Burbuja de WhatsApp', 'ajustes'], ['legal', 'Datos legales', 'ajustes']];
 const PAL = { on: 'activo', img: 'foto', src: 'video', titulo: 'título', texto: 'texto', boton: 'botón', prod: 'producto', dest: 'destino', numero: 'número', msgs: 'mensajes', orden: 'orden de la página', foto: 'fotos de productos', fuente: 'letra', neon: 'brillo neón', neonF: 'fuerza del neón', colsPc: 'columnas en PC', colsCel: 'columnas en celular', buscador: 'buscador', filtroCat: 'filtro por categoría', filtroColor: 'filtro por color', ajuste: 'descuento o recargo %', precio: 'precio', minimo: 'compra mínima', aviso: 'aviso', plazo: 'plazo', cartel: 'cartel', zonas: 'zona', retiro: 'retiro', envio: 'moto', correo: 'correo', dis: 'diseño', vel: 'velocidad', idx: 'lugar', en: 'ubicación', tam: 'tamaño', color: 'color', fon: 'fondo', luz: 'luz', avisos: 'franja de avisos', seg: 'segundos', etq: 'etiquetas', poco: 'aviso de poco stock', sinStock: 'producto sin stock cargado', catTitulo: 'título del catálogo', achica: 'se achica al bajar', difu: 'costados difuminados', gracias: 'mensaje de gracias', envioTexto: 'texto de envíos', enc: 'encuadre', titular: 'titular', cuit: 'CUIT', domicilio: 'domicilio', horario: 'horario', garantia: 'garantía', dataFiscal: 'Data Fiscal', hero: 'producto grande', alto: 'alto' };
@@ -142,7 +143,7 @@ function difConfig(a, b) {
     if (!o) { pon('producto', p.id, n, 'Producto agregado', '', 'Precio ' + plata(p.precio)); continue; }
     for (const [k, l] of Object.entries(PCAMPOS)) {
       if (igualV(o[k], p[k])) continue;
-      const det = k === 'fcol' || k === 'encs';
+      const det = ['fcol', 'encs', 'img3c', 'red3'].includes(k);
       pon(k === 'precio' || k === 'antes' || k === 'tiers' ? 'precio' : k === 'img3d' || det ? 'foto' : 'producto', p.id, n, l, det ? '' : k === 'precio' || k === 'antes' ? (vacio(o[k]) ? '' : plata(o[k])) : ver(k, o[k]), det ? '' : k === 'precio' || k === 'antes' ? (vacio(p[k]) ? '' : plata(p[k])) : ver(k, p[k]), ['p', p.id, k], o[k]);
     }
     let mr = ['pm', p.id]; const mv = Object.fromEntries(['fotos', 'rutas', 'orden', 'videos', 'video', 'primero', 'fcol'].map(k => [k, o[k]])), pf = (...a) => { pon(...a, mr || undefined, mv); mr = null; };   // las fotos vuelven todas juntas
@@ -1027,7 +1028,7 @@ async function rutas(req, env, ctx) {
   const url = new URL(req.url), r = url.pathname.replace(/\/+$/, '') || '/', M = req.method;
   if (M === 'OPTIONS') return new Response(null, { status: 204, headers: cors(req, env) });
   if (M === 'GET' && r.startsWith('/media/')) return servirMedia(req, env, 'm/' + r.slice(7), ctx);
-  if (r === '/salud') return J(req, env, { ok: true, token: !!env.MP_ACCESS_TOKEN, db: !!env.DB, admin: !!env.ADMIN_PASSWORD, mail: !!(env.RESEND_API_KEY && env.MAIL_FROM), media: !!env.MEDIA, captcha: !!env.TURNSTILE_SECRET });
+  if (r === '/salud') return J(req, env, { ok: true, version: VERSION_WORKER, token: !!env.MP_ACCESS_TOKEN, db: !!env.DB, admin: !!env.ADMIN_PASSWORD, mail: !!(env.RESEND_API_KEY && env.MAIL_FROM), media: !!env.MEDIA, captcha: !!env.TURNSTILE_SECRET });
 
   /* Webhook de Mercado Pago */
   if (r === '/webhook') {
